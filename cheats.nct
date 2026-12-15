@@ -1,6 +1,6 @@
 <?xml version='1.0' encoding='utf-8'?>
 <NCT version="2.0" app="NxCheats" appVersion="1.0.0">
-  <Game tid="0100F1E0233FA000" bid="649312BB01B5B657" />
+  <Game tid="01006FA0233F8000" bid="75A8220063890BCD" />
   <DataSets>
     <DataSet name="aria_id">
       0000: 对战中心
@@ -429,17 +429,18 @@
     </DataSet>
   </DataSets>
   <Columns>
-    <Column id="#0" width="52" />
-    <Column id="name" width="90" />
-    <Column id="kind" width="120" />
+    <Column id="name" width="183" />
+    <Column id="kind" width="87" />
     <Column id="addr" width="120" />
     <Column id="type" width="64" />
     <Column id="value" width="120" />
-    <Column id="now" width="90" />
-    <Column id="state" width="84" />
+    <Column id="now" width="136" />
+    <Column id="state" width="47" />
     <Column id="action" width="64" />
   </Columns>
   <Projects>
+    <Header name="作者 露易娘 -测试超长文本：12234567890ABCDEF，00000000000000000000000000000000000000000000000000" level="0" open="1" color="#FF0000" />
+    <Link name="https://github.com/Ruimusume" url="https://github.com/Ruimusume" level="1" color="#FF0080" />
     <Project name="地址" kind="数值读取" type="2 字节" hex="1" showText="1" dataRef="aria_id">
       <Code>58000000 041F8688
 58001000 000049A0
@@ -450,16 +451,36 @@
       <Options />
       <Selected>0</Selected>
     </Project>
-    <Project name="地址修改" kind="数值修改/锁定" type="2 字节" hex="1" showText="1" mode="锁定" dataRef="aria_id">
+    <Project name="地址修改" kind="数值修改/锁定" type="2 字节" hex="1" showText="1" mode="锁定" inputHex="1" color="#0080FF" dataRef="aria_id">
       <Code>[[main+041F8688]+49A0]+31CEC</Code>
       <OnValue />
       <OffValue />
       <Options />
-      <Selected>188</Selected>
+      <Selected>0</Selected>
     </Project>
-    <Project name="非下拉数值锁定" kind="数值修改/锁定" type="2 字节" hex="1" showText="0" mode="锁定">
+    <Project name="非下拉数值锁定" kind="数值修改/锁定" type="2 字节" hex="1" showText="0" mode="修改" inputHex="1">
       <Code>[[main+041F8688]+49A0]+31CEC</Code>
       <Value>0000</Value>
+      <OnValue />
+      <OffValue />
+      <Options />
+      <Selected>0</Selected>
+    </Project>
+    <Project name="开和关" kind="开关功能" type="2 字节" hex="1" showText="0" offType="2 字节">
+      <Code>[[main+041F8688]+4AD0]+5ED0A	7800</Code>
+      <OffCode>[[main+041F8688]+4AD0]+5ED0A 2000</OffCode>
+      <Value>7800</Value>
+      <OnValue>7800</OnValue>
+      <OffValue>2000</OffValue>
+      <Options />
+      <Selected>0</Selected>
+    </Project>
+    <Project name="多代码功能" kind="多代码开关（ASM）" type="2 字节" hex="1" showText="0">
+      <Code>[[main+041F8688]+4AD0]+5ED0A 2000
+[[main+041F8688]+4AD0]+5E5A0 2106</Code>
+      <OffCode>[[main+041F8688]+4AD0]+5ED0A	7800
+[[main+041F8688]+4AD0]+5E5A0	7801</OffCode>
+      <Value />
       <OnValue />
       <OffValue />
       <Options />
