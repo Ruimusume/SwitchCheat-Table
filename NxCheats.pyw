@@ -146,7 +146,7 @@ if getattr(sys, "frozen", False):      # 打包成 exe 后：配置放在 exe �
     HERE = os.path.dirname(os.path.abspath(sys.executable))
 else:
     HERE = os.path.dirname(os.path.abspath(__file__))
-CONF = os.path.join(HERE, "NxCheats.json")
+CONF = os.path.join(HERE, "SwitchCheatsTable.json")
 
 
 def resource_path(rel):
@@ -5549,26 +5549,22 @@ class App(object):
 
     # ---------------------------------------------------------------- 外观
     def _set_window_icon(self, root):
-        """窗口 / 任务栏图标：优先 chetasimg\app.ico。
+        """窗口 / 任务栏图标：读 img 目录的 app.ico / app.png。
 
         .ico 比 .png 旧就不用（换图后不会还显示旧图标），改用 app.png。
         两套素材都找不到时保持默认空白图标。
         """
-        for d in ("chetasimg", "img"):
-            ico = resource_path(os.path.join(d, "app.ico"))
-            png = resource_path(os.path.join(d, "app.png"))
-            if os.path.exists(ico) and (not os.path.exists(png) or
-                                        os.path.getmtime(ico) >= os.path.getmtime(png)):
-                try:
-                    root.iconbitmap(ico)
-                    root.iconbitmap(default=ico)   # 弹窗也用它
-                    return
-                except tk.TclError:
-                    pass
-        for d in ("chetasimg", "img"):
-            png = resource_path(os.path.join(d, "app.png"))
-            if not os.path.exists(png):
-                continue
+        ico = resource_path(os.path.join("img", "app.ico"))
+        png = resource_path(os.path.join("img", "app.png"))
+        if os.path.exists(ico) and (not os.path.exists(png) or
+                                    os.path.getmtime(ico) >= os.path.getmtime(png)):
+            try:
+                root.iconbitmap(ico)
+                root.iconbitmap(default=ico)   # 弹窗也用它
+                return
+            except tk.TclError:
+                pass
+        if os.path.exists(png):
             try:
                 img = tk.PhotoImage(file=png)
                 side = min(img.width(), img.height())
@@ -8272,7 +8268,7 @@ class App(object):
 
     # ---------------------------------------------------------------- 关于
     def _about_pic(self, names, size=72):
-        """读关于页的图片（优先 chetasimg）；用 Pillow 平滑缩到指定大小。"""
+        """读关于页的图片（img 目录）；用 Pillow 平滑缩到指定大小。"""
         try:
             from PIL import Image, ImageTk
         except ImportError:
@@ -8326,10 +8322,8 @@ class App(object):
 
         body = tk.Frame(f, bg=bg)
         body.pack(pady=(18, 0))
-        logo = self._about_pic((os.path.join("chetasimg", "app.png"),
-                                os.path.join("img", "app.png")), 72)
-        art = self._about_pic((os.path.join("chetasimg", "img.png"),
-                               os.path.join("img", "img.png")), 72)
+        logo = self._about_pic((os.path.join("img", "app.png"),), 72)
+        art = self._about_pic((os.path.join("img", "img.png"),), 72)
         if logo:
             self._about_logo = logo            # 防止被回收
             tk.Label(body, image=logo, bg=bg, bd=0).pack(side="left", padx=(0, 26))
