@@ -14,6 +14,10 @@ Switch用的CT工具，提供了像CT表那样的功能，更加贴近PC修改�
 **Switch Cheat Table不仅只是开关金手指代码那么简单,比CE功能还要顺手，任意制作自己的Switch金手指功能表吧~**
 <div align="center"><img src="https://github.com/Ruimusume/SwitchCheat-Table/blob/main/Swirch Cheats Table.png?raw=true" /></div>
 
+# 所需库
+UI相关
+``pip install Pillow``<br>
+
 ## 致谢
 
 这个工具是站在别人肩膀上做出来的，特别感谢：
