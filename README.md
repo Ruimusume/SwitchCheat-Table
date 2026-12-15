@@ -6,13 +6,13 @@
 在 PC 上支持给实机和模拟器编辑使用金手指，交互尽量贴近 [Cheat Engine](https://github.com/cheat-engine/cheat-engine/)；<br>
 单文件、零第三方依赖。
 
-<div align="center"><img src="https://github.com/Ruimusume/SwitchCheats-Table/blob/main/Switch%20Cheats%20Table.png?raw=true" /></div>
+<div align="center"><img src="https://github.com/Ruimusume/SwitchCheats-Table/blob/main/LOGO.png?raw=true" /></div>
 
 > [!CAUTION]
 Switch用的CT表工具，提供了像CT表那样的功能，更加贴近PC修改器的交互
 
 **Switch Cheat Table不仅只是开关金手指代码那么简单,比CE功能还要顺手，任意制作自己的Switch金手指功能表吧~**
-<div align="center"><img src="https://github.com/Ruimusume/SwitchCheats-Table/blob/main/Swirch Cheats Table.png?raw=true" /></div>
+<div align="center"><img src="https://github.com/Ruimusume/SwitchCheats-Table/blob/main/Switch%20Cheats%20Table.png?raw=true" /></div>
 
 # 使用方法
 ### Swtich主机 Noxes连接
