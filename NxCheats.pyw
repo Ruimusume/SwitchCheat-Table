@@ -1,37 +1,4 @@
-#!/usr/bin/env python3
-# -*- coding: utf-8 -*-
-"""
-Switch Cheat Table · Noexes / sys-botbase / 模拟器 GDB Stub
-==========================================================
-
-一个「金手指表」小工具：同一个界面、同一套指针表达式，三种连接方式任选其一。
-
-    1. Noexes        实机，TCP 7331（JNoExs 要关掉，只能占一条连接）
-    2. sys-botbase   实机，TCP 6000（文本协议，每行一条命令）
-    3. GDB Stub      模拟器（eden / yuzu / lichii…），TCP 6543
-
-表里每一条 = 描述 + 指针表达式 + 类型 + 锁定值：
-
-    [操作列]  修改 → 写一次；锁定 / 解锁 → 持续写 / 停止
-            开关功能：开启 / 关闭
-    [写入一次]  只写一次，不锁定
-    [读取一次]  按表达式解析地址，读回当前值
-
-日志页可以定时读取「任意指针的 2 字节数值」，带时间戳、变化方向；
-默认只在变化时记录，也可以每条都记。
-
-指针写法（和 CE / JNoExs 一致）：
-
-    main / heap            模块基址 / 堆基址（模拟器用 alias 堆窗口）
-    041F8688               不带 0x 也当十六进制
-    [X]                    在 X 处读 8 字节当作下一级地址
-    + / -                  偏移
-
-    例：[[main+041F8688]+49A0]+31CEC
-
-依赖：仅 Python 标准库（tkinter）。Windows 下后缀 .pyw 就没有控制台窗口。
-"""
-
+import ctypes
 import json
 import os
 import queue
@@ -45,6 +12,11 @@ import tkinter as tk
 import webbrowser
 import xml.etree.ElementTree as ET
 from tkinter import ttk
+
+try:
+    from ctypes import wintypes as wt
+except ImportError:
+    wt = None
 
 APP_NAME = "Switch Cheat Table (Noexes / sys-botbase / Emu)"
 APP_VER = "1.0.0"
@@ -80,15 +52,35 @@ BYTE_ARRAY = "字节数组"
 BYTE_ARRAY_RE = re.compile(r"^字节数组(?:\((\d+)\))?$")
 
 # 项目类别
-KINDS = ("数值读取", "数值修改/锁定", "开关功能")
+SWITCH_KIND = "开关功能"
+ASM_KIND = "多代码开关（ASM）"
+SWITCH_CHEAT_KIND = "Switch金手指"
+KINDS = ("数值读取", "数值修改/锁定", SWITCH_KIND, ASM_KIND,
+         SWITCH_CHEAT_KIND)
 MODES = ("修改", "锁定")
-KIND_ALIASES = {"下拉列表": "数值修改/锁定"}
+KIND_ALIASES = {"下拉列表": "数值修改/锁定",
+                "ASM开关": ASM_KIND, "多代码开关": ASM_KIND,
+                "Swtich金手指": SWITCH_CHEAT_KIND}
+KIND_DISPLAY = {ASM_KIND: "ASM开关"}
 
 
 def norm_kind(kind):
     """旧类别兼容：下拉列表 → 数值修改/锁定。"""
     k = KIND_ALIASES.get(str(kind or ""), str(kind or ""))
     return k if k in KINDS else KINDS[0]
+
+
+def is_switch_kind(kind):
+    """开关功能 / 多代码开关（ASM）：左关右开、单按钮切换。"""
+    return norm_kind(kind) in (SWITCH_KIND, ASM_KIND)
+
+
+def is_asm_kind(kind):
+    return norm_kind(kind) == ASM_KIND
+
+
+def is_switch_cheat_kind(kind):
+    return norm_kind(kind) == SWITCH_CHEAT_KIND
 
 
 def is_header(c):
@@ -149,7 +141,6 @@ TYPE_NAME_OF = {1: "1 字节", 2: "2 字节", 3: "3 字节", 4: "4 字节",
                 6: "6 字节", 7: "7 字节", 8: "8 字节"}
 CODE_WORD = re.compile(r"^[0-9A-Fa-f]{8}$")
 
-TEST_EXPR = "[[main+041F8688]+49A0]+31CEC"     # 作者给的测试指针
 
 if getattr(sys, "frozen", False):      # 打包成 exe 后：配置放在 exe 旁边
     HERE = os.path.dirname(os.path.abspath(sys.executable))
@@ -171,7 +162,7 @@ def resource_path(rel):
 # ====================================================================== 小工具
 
 class LinkError(Exception):
-    """连接 / 协议层面的错误（UI 统一捕获后写日志）。"""
+    """连接 / 协议层面的错误（UI 统一捕获后提示）。"""
 
     def __init__(self, msg, rc=None):
         Exception.__init__(self, msg)
@@ -681,6 +672,26 @@ def _parse_cheat_words(words):
     return "", 0, None, True, "代码里没有可用的地址"
 
 
+def _split_expr_space_value(line):
+    """尝试把「指针表达式 十六进制数值」拆开（Tab / 空格分隔）。
+
+    不是这种写法时返回 ("", "")；普通带空格的表达式如「main + 100」不会误判。
+    """
+    parts = str(line or "").rsplit(None, 1)
+    if len(parts) != 2:
+        return "", ""
+    cand_expr, cand_val = parts[0].strip(), parts[1].strip()
+    vt = cand_val.replace("_", "")
+    if vt.lower().startswith("0x"):
+        vt = vt[2:]
+    if not vt or not re.match(r"^[0-9A-Fa-f]+$", vt):
+        return "", ""
+    expr = "".join(cand_expr.split())
+    if not expr or validate_project_expr(expr):
+        return "", ""
+    return expr, cand_val
+
+
 def parse_project_code(text):
     """解析项目的「代码 / 地址」输入。
 
@@ -708,6 +719,12 @@ def parse_project_code(text):
         if not words:
             return "", 0, None, True, "代码是空的"
         return _parse_cheat_words(words)
+    for ln in lines:
+        sp_expr, sp_val = _split_expr_space_value(ln)
+        if sp_expr:
+            return "", 0, None, False, (
+                "格式有误：地址后面的数值 %s 只支持在「开关功能」里使用"
+                % sp_val)
     expr = "".join(str(text).split())
     verr = validate_project_expr(expr)
     if verr:
@@ -715,11 +732,878 @@ def parse_project_code(text):
     return expr, 0, None, False, ""
 
 
+def parse_switch_code(text):
+    """开关功能的「代码 / 地址」解析。
+
+    在普通指针表达式 / 大气层金手指代码之外，支持表达式后面用 Tab、冒号或
+    空格跟一个十六进制数值，并自动按数值位数确定字节宽度：
+
+        [[main+041F8688]+4AD0]+5ED0A\t7800
+        [[main+041F8688]+4AD0]+5ED0A:7800
+        [[main+041F8688]+4AD0]+5ED0A 7800
+
+    返回 (expr, size, value, is_code, err)。size=0 表示没带字节宽度。
+    """
+    raw = str(text or "")
+    lines = []
+    for rawline in raw.splitlines():
+        s = rawline.split("#", 1)[0].strip()
+        if s:
+            lines.append(s)
+    if not lines:
+        return "", 0, None, False, "代码 / 地址是空的"
+    words, is_code = [], True
+    for ln in lines:
+        toks = ln.split()
+        if not all(CODE_WORD.match(t) for t in toks):
+            is_code = False
+            break
+        words.extend(toks)
+    if is_code:
+        if not words:
+            return "", 0, None, True, "代码是空的"
+        return _parse_cheat_words(words)
+    line = lines[0]
+    marks = [(line.find(sep), sep) for sep in (":", "\t")
+             if line.find(sep) >= 0]
+    if marks:
+        pos, _sep = min(marks)
+        expr_part, val_part = line[:pos].strip(), line[pos + 1:].strip()
+    else:
+        expr_part, val_part = line, ""
+        sp_expr, sp_val = _split_expr_space_value(line)
+        if sp_expr:
+            expr_part, val_part = sp_expr, sp_val
+    expr = "".join(expr_part.split())
+    verr = validate_project_expr(expr)
+    if verr:
+        return "", 0, None, False, verr
+    if not val_part:
+        return expr, 0, None, False, ""
+    vt = val_part.strip().replace("_", "")
+    if vt.lower().startswith("0x"):
+        vt = vt[2:]
+    if not vt or not re.match(r"^[0-9A-Fa-f]+$", vt):
+        return "", 0, None, False, "数值不是十六进制：%s" % val_part
+    size = _fit_size((len(vt) + 1) // 2)
+    if not size:
+        return "", 0, None, False, "数值超过 8 字节"
+    return expr, size, int(vt, 16), False, ""
+
+
+def _asm_entry(expr, width, val):
+    typ = TYPE_NAME_OF.get(width)
+    if not typ:
+        return None, "不支持的字节宽度：%d" % width
+    return {"expr": expr, "type": typ, "value": hexs(val, width)}, ""
+
+
+def _parse_cheat_writes(words):
+    """走一遍大气层金手指词表，取出全部写入操作（可多段）。
+
+    返回 (writes, err)，writes 是 [(expr, width, value), ...]。
+    支持 0 型静态写入、4/5/7 型寄存器运算和 6 型写内存。
+    """
+    cur = {}
+    writes = []
+    i, n = 0, len(words)
+    steps = 0
+    while i < n:
+        steps += 1
+        if steps > 256:
+            return [], "代码太长（超过 256 条）"
+        w = int(words[i], 16)
+        t = (w >> 28) & 0xF
+        width = (w >> 24) & 0xF or 4
+        m = (w >> 20) & 0xF
+        r = (w >> 16) & 0xF
+        if t == 0x0:                 # 静态写入
+            if i + 1 >= n:
+                return [], "0 型代码不完整（缺偏移）"
+            off = ((w & 0xFF) << 32) | int(words[i + 1], 16)
+            if m not in (0, 1):
+                return [], "只支持 main（0）/ heap（1）区域"
+            base = "main" if m == 0 else "heap"
+            need = 4 if width == 8 else 3
+            if i + need > n:
+                return [], "0 型代码不完整（缺写入值）"
+            val = int(words[i + 2], 16)
+            if width == 8:
+                val = (val << 32) | int(words[i + 3], 16)
+            writes.append(("%s+%X" % (base, off), width, val))
+            i += need
+            continue
+        if t == 0x4:                 # 寄存器 = 常数
+            if i + 2 >= n:
+                return [], "4 型代码不完整"
+            cur[r] = "%X" % ((int(words[i + 1], 16) << 32) | int(words[i + 2], 16))
+            i += 3
+            continue
+        if t == 0x5:                 # 寄存器 = 读内存（指针）
+            if i + 1 >= n:
+                return [], "5 型代码不完整（缺偏移）"
+            mode = (w >> 12) & 0xF
+            off = ((w & 0xFF) << 32) | int(words[i + 1], 16)
+            if mode == 0:
+                base = {0: "main", 1: "heap"}.get(m)
+                if not base:
+                    return [], "只支持 main / heap 起始"
+                cur[r] = "[%s+%X]" % (base, off)
+            elif mode == 1:
+                if r not in cur:
+                    return [], "R%d 还没赋值" % r
+                cur[r] = "[%s+%X]" % (cur[r], off)
+            elif mode == 2:
+                rr = (w >> 8) & 0xF
+                if rr not in cur:
+                    return [], "R%d 还没赋值" % rr
+                cur[r] = "[%s+%X]" % (cur[rr], off)
+            else:
+                return [], "5 型只支持模式 0/1/2"
+            i += 2
+            continue
+        if t == 0x7:                 # 寄存器运算（老式）
+            c = (w >> 12) & 0xF
+            if i + 1 >= n or r not in cur:
+                return [], "7 型代码不完整或寄存器未赋值"
+            val = int(words[i + 1], 16)
+            if c == 0:
+                cur[r] = "%s+%X" % (cur[r], val)
+            elif c == 1:
+                cur[r] = "%s-%X" % (cur[r], val)
+            else:
+                return [], "7 型只支持加 / 减"
+            i += 2
+            continue
+        if t == 0x6:                 # 把值写进寄存器指向的地址
+            if i + 2 >= n or r not in cur:
+                return [], "6 型代码不完整或寄存器未赋值"
+            if (w >> 8) & 0xF:
+                return [], "6 型暂不支持偏移寄存器"
+            val = (int(words[i + 1], 16) << 32) | int(words[i + 2], 16)
+            writes.append((cur[r], width, val))
+            i += 3
+            continue
+        return [], "暂不支持 %X 型代码" % t
+    if not writes:
+        return [], "代码里没有可用的写入地址"
+    return writes, ""
+
+
+def parse_asm_code(text):
+    """解析多代码开关（ASM）的代码 / 地址（多行、多地址）。
+
+    支持：
+      - 大气层金手指静态写入（04000000 addr value / 08000000 addr v1 v2）
+        与指针链写入（58000000 ... 64000000 ...），可多行多段
+      - 每行一个「指针表达式 + 值」（Tab / 冒号 / 空格分隔）
+
+    返回 (writes, err)，writes = [{"expr", "type", "value"}, ...]。
+    """
+    raw = str(text or "")
+    lines = []
+    for rawline in raw.splitlines():
+        s = rawline.split("#", 1)[0].strip()
+        if s:
+            lines.append(s)
+    if not lines:
+        return [], "代码 / 地址是空的"
+    writes = []
+    if all(all(CODE_WORD.match(t) for t in ln.split()) for ln in lines):
+        words = []
+        for ln in lines:
+            words.extend(ln.split())
+        raw_writes, err = _parse_cheat_writes(words)
+        if err:
+            return [], err
+        for expr, width, val in raw_writes:
+            entry, eerr = _asm_entry(expr, width, val)
+            if eerr:
+                return [], eerr
+            writes.append(entry)
+        return writes, ""
+    for no, ln in enumerate(lines, 1):
+        if all(CODE_WORD.match(t) for t in ln.split()):
+            raw_writes, err = _parse_cheat_writes(ln.split())
+            if err:
+                return [], "第 %d 行：%s" % (no, err)
+            for expr, width, val in raw_writes:
+                entry, eerr = _asm_entry(expr, width, val)
+                if eerr:
+                    return [], "第 %d 行：%s" % (no, eerr)
+                writes.append(entry)
+            continue
+        expr, size, val, _is, err = parse_switch_code(ln)
+        if err:
+            return [], "第 %d 行：%s" % (no, err)
+        if not size or val is None:
+            return [], "第 %d 行：缺少数值（每行都要有地址和值）" % no
+        typ = TYPE_NAME_OF.get(size)
+        if not typ:
+            return [], "第 %d 行：不支持的字节宽度" % no
+        writes.append({"expr": expr, "type": typ, "value": hexs(val, size)})
+    if not writes:
+        return [], "代码里没有可用的地址"
+    return writes, ""
+
+
+def switch_opcode_len(words, i):
+    """Switch 金手指指令占多少个 32 位字；不完整或未知返回 0。"""
+    left = len(words) - i
+    if left <= 0:
+        return 0
+    w = words[i]
+    t, width = w >> 28, (w >> 24) & 0xF
+
+    def vm_int(bits):
+        return 2 if bits == 8 else 1
+
+    if t in (0x0, 0x1):
+        n = 2 + vm_int(width)
+    elif t in (0x2, 0x8):
+        n = 1
+    elif t == 0x3:
+        n = 2 if width == 0 else 1
+    elif t in (0x4, 0x6):
+        n = 3
+    elif t in (0x5, 0x7):
+        n = 2
+    elif t == 0x9:
+        n = 1 + (vm_int(width) if (w >> 8) & 0xF else 0)
+    elif t == 0xA:
+        n = 2 if (w >> 8) & 0xF in (2, 4, 5) else 1
+    elif t == 0xC:
+        sub = (w >> 24) & 0xF
+        if sub == 0:
+            x = (w >> 8) & 0xF
+            n = (1 + vm_int((w >> 20) & 0xF) if x == 4
+                 else (2 if x in (0, 2) else 1))
+        elif sub in (1, 2, 3):
+            n = 1
+        elif sub == 4:
+            n = 3
+        else:
+            return 0
+    elif t == 0xF:
+        if (w >> 24) & 0xF != 0xF:
+            return 0
+        sub = (w >> 20) & 0xF
+        if sub in (0, 1):
+            n = 1
+        elif sub == 0xF:
+            n = 2 if (w >> 8) & 0xF in (0, 2) else 1
+        else:
+            return 0
+    else:
+        return 0
+    return n if n <= left else 0
+
+
+def _sw_is_code_store(w):
+    return (w & 0xFFFEFF00) == 0x04000000
+
+
+def switch_parse_code_patch(words):
+    """Breeze 的代码补丁格式：C046E5E0 原指令… 20000000 后写补丁值。
+
+    返回 patches 列表（header / offset / original / hack），不是这种格式返回 None。
+    """
+    n = len(words)
+    if not n:
+        return None
+    i = 0
+    if words[0] >> 28 == 0x8:
+        i = 1
+    elif n >= 3 and words[0] >> 24 == 0xC4:
+        i = 3
+    if i >= n or words[i] != 0xC046E5E0:
+        return None
+    i += 1
+    patches = []
+    while i < n and words[i] != 0x20000000:
+        if i + 3 > n or not _sw_is_code_store(words[i]):
+            return None
+        p = {"header": words[i], "offset": words[i + 1],
+             "original": words[i + 2], "hack": 0}
+        if any(q["header"] == p["header"] and q["offset"] == p["offset"]
+               for q in patches):
+            return None
+        patches.append(p)
+        i += 3
+    if i >= n or not patches:
+        return None
+    i += 1
+    written = [False] * len(patches)
+    while i < n:
+        step = switch_opcode_len(words, i)
+        if step == 0:
+            return None
+        if step == 3 and _sw_is_code_store(words[i]):
+            for k, p in enumerate(patches):
+                if p["header"] == words[i] and p["offset"] == words[i + 1]:
+                    p["hack"] = words[i + 2]
+                    written[k] = True
+        i += step
+    if not all(written):
+        return None
+    return patches
+
+
+def _parse_switch_cheat_text(text):
+    """Switch 金手指文本 → (title, words, err)。支持单条 [名称] 块，可省略名称。"""
+    raw = str(text or "")
+    blocks, loose = [], []
+    cur = None
+    for lineno, rawline in enumerate(raw.splitlines(), 1):
+        line = rawline.strip()
+        if not line or line.startswith("#") or line.startswith("//"):
+            continue
+        m = re.match(r"^\[(.*)\]$", line)
+        if m:
+            cur = {"name": m.group(1).strip(), "words": []}
+            blocks.append(cur)
+            continue
+        if re.match(r"^\{.*\}$", line):
+            return "", [], "暂不支持主代码（{…}）"
+        code_part = line.split("//", 1)[0].strip()
+        if not code_part:
+            continue
+        for tok in code_part.split():
+            if not re.fullmatch(r"[0-9A-Fa-f]{8}", tok):
+                return "", [], ("第 %d 行不是有效的 Switch 金手指码：%s"
+                               % (lineno, rawline.strip()))
+            (cur["words"] if cur is not None else loose).append(int(tok, 16))
+    if blocks:
+        if loose:
+            return "", [], "金手指码要写在 [名称] 下面"
+        if len(blocks) > 1:
+            return "", [], "一次只能填一条 Switch 金手指（检测到多个 [名称]）"
+        if not blocks[0]["words"]:
+            return "", [], "金手指代码是空的"
+        return blocks[0]["name"], blocks[0]["words"], ""
+    if not loose:
+        return "", [], "金手指代码是空的"
+    return "", loose, ""
+
+
+def _sw_cond(c, a, b):
+    if c == 1:
+        return a > b
+    if c == 2:
+        return a >= b
+    if c == 3:
+        return a < b
+    if c == 4:
+        return a <= b
+    if c == 5:
+        return a == b
+    if c == 6:
+        return a != b
+    raise ValueError("不支持的条件码 %d" % c)
+
+
+def _sw_math(op, a, b, width):
+    if width not in (1, 2, 4, 8):
+        raise ValueError("不支持的运算宽度 %d" % width)
+    bits = width * 8
+    mask = (1 << bits) - 1
+    a &= mask
+    if op in (10, 11, 12, 13):
+        if width == 4:
+            fmt = "<f"
+        elif width == 8:
+            fmt = "<d"
+        else:
+            raise ValueError("浮点运算需要 4 或 8 字节")
+        fa = struct.unpack(fmt, a.to_bytes(width, "little"))[0]
+        fb = struct.unpack(fmt, (b & mask).to_bytes(width, "little"))[0]
+        if op == 10:
+            v = fa + fb
+        elif op == 11:
+            v = fa - fb
+        elif op == 12:
+            v = fa * fb
+        else:
+            if fb == 0:
+                raise ValueError("浮点除以 0")
+            v = fa / fb
+        return int.from_bytes(struct.pack(fmt, v), "little")
+    b &= mask
+    if op == 0:
+        v = a + b
+    elif op == 1:
+        v = a - b
+    elif op == 2:
+        v = a * b
+    elif op == 3:
+        v = a << (b & 63)
+    elif op == 4:
+        v = a >> (b & 63)
+    elif op == 5:
+        v = a & b
+    elif op == 6:
+        v = a | b
+    elif op == 7:
+        v = ~a
+    elif op == 8:
+        v = a ^ b
+    elif op == 9:
+        v = a
+    else:
+        raise ValueError("不支持的运算 %d" % op)
+    return v & mask
+
+
+class SwitchCheatProgram(object):
+    """一条 Switch（Atmosphère / Breeze）金手指代码。"""
+
+    def __init__(self, text):
+        title, words, err = _parse_switch_cheat_text(text)
+        if err:
+            raise ValueError(err)
+        if not words:
+            raise ValueError("金手指代码是空的")
+        self.title = title
+        self.words = words
+        self.ops = []
+        i = 0
+        while i < len(words):
+            step = switch_opcode_len(words, i)
+            if not step:
+                raise ValueError("第 %d 个字的指令不完整或暂不支持" % i)
+            self.ops.append((i, step, words[i]))
+            i += step
+        self.cond = {}       # 条件开始下标 -> (else 下标或 None, 结束下标)
+        self.else_end = {}   # else 下标 -> 结束下标
+        self.loops = {}      # 循环开始 <-> 循环结束
+        stack = []
+        for idx, (pos, step, w) in enumerate(self.ops):
+            t = w >> 28
+            sub = (w >> 24) & 0xF
+            if t in (0x1, 0x8) or (t == 0xC and sub in (0, 4)):
+                stack.append(["cond", idx, None])
+            elif t == 0x3 and sub == 0:
+                stack.append(["loop", idx, None])
+            elif t == 0x2:
+                if not stack or stack[-1][0] != "cond":
+                    raise ValueError("条件结束指令没有对应的条件开始")
+                if sub == 1:
+                    if stack[-1][2] is not None:
+                        raise ValueError("同一个条件块里有多个 else")
+                    stack[-1][2] = idx
+                elif sub == 0:
+                    _tag, open_idx, else_idx = stack.pop()
+                    self.cond[open_idx] = (else_idx, idx)
+                    if else_idx is not None:
+                        self.else_end[else_idx] = idx
+                else:
+                    raise ValueError("不支持的条件结束类型 %X" % sub)
+            elif t == 0x3 and sub == 1:
+                if not stack or stack[-1][0] != "loop":
+                    raise ValueError("循环结束没有对应的循环开始")
+                _tag, open_idx, _else = stack.pop()
+                self.loops[open_idx] = idx
+                self.loops[idx] = open_idx
+        if stack:
+            raise ValueError("条件块或循环缺少结束（例如 20000000）")
+        self.patches = switch_parse_code_patch(words) or []
+
+    def _cond_false_next(self, idx):
+        else_idx, end_idx = self.cond.get(idx, (None, None))
+        if end_idx is None:
+            raise ValueError("条件块不匹配")
+        return (else_idx + 1) if else_idx is not None else (end_idx + 1)
+
+    def run(self, read, write, main_addr, heap_addr, alias_addr=0,
+            step_limit=200000, write_log=None):
+        """执行一遍金手指（读/写通过传入的 read / write 回调）。"""
+        masks = {1: 0xFF, 2: 0xFFFF, 4: 0xFFFFFFFF,
+                 8: 0xFFFFFFFFFFFFFFFF}
+
+        def base(m):
+            if m == 0:
+                return main_addr or 0
+            if m == 1:
+                return heap_addr or 0
+            if m == 2:
+                return alias_addr or heap_addr or 0
+            return 0
+
+        def load(addr, width):
+            if not addr:
+                raise ValueError("地址为 0，无法读取")
+            if width not in masks:
+                raise ValueError("不支持的读取宽度 %d" % width)
+            data = read(int(addr), width)
+            if data is None or len(data) < width:
+                raise ValueError("读取内存失败 0x%X" % int(addr))
+            return int.from_bytes(data[:width], "little")
+
+        def store(addr, width, value):
+            if not addr:
+                raise ValueError("地址为 0，无法写入")
+            if width not in masks:
+                raise ValueError("不支持的写入宽度 %d" % width)
+            val = int(value) & masks[width]
+            write(int(addr), val.to_bytes(width, "little"))
+            if write_log is not None:
+                write_log.append((int(addr), width, val))
+
+        regs = [0] * 16
+        saved = [0] * 16
+        statics = {}
+        words = self.words
+        ops = self.ops
+        idx = 0
+        steps = 0
+        while idx < len(ops):
+            steps += 1
+            if steps > step_limit:
+                raise ValueError("金手指执行步数过多，可能有死循环")
+            pos, step, w = ops[idx]
+            t = w >> 28
+            sub = (w >> 24) & 0xF
+            if t == 0x0:                         # 静态写入
+                width = sub or 4
+                m = (w >> 20) & 0xF
+                r = (w >> 16) & 0xF
+                a40 = ((w & 0xFF) << 32) | words[pos + 1]
+                val = words[pos + 2]
+                if width == 8:
+                    val = (val << 32) | words[pos + 3]
+                store(base(m) + regs[r] + a40, width, val)
+                idx += 1
+            elif t == 0x1:                       # 内存条件块
+                width = sub or 4
+                m = (w >> 20) & 0xF
+                cnd = (w >> 16) & 0xF
+                xtype = (w >> 12) & 0xF
+                r = (w >> 8) & 0xF
+                a40 = ((w & 0xFF) << 32) | words[pos + 1]
+                val = words[pos + 2]
+                if width == 8:
+                    val = (val << 32) | words[pos + 3]
+                if xtype == 0:
+                    at = base(m) + a40
+                elif xtype == 1:
+                    at = base(m) + regs[r] + a40
+                else:
+                    raise ValueError("1 型条件不支持操作数类型 %d" % xtype)
+                mask = masks.get(width)
+                if not mask:
+                    raise ValueError("不支持的读取宽度 %d" % width)
+                if not _sw_cond(cnd, load(at, width) & mask, val & mask):
+                    idx = self._cond_false_next(idx)
+                    continue
+                idx += 1
+            elif t == 0x8:                       # 按键条件块：开=锁定，视为满足
+                idx += 1
+            elif t == 0x2:                       # 条件结束 / else
+                if sub == 1:
+                    idx = self.else_end.get(idx, idx) + 1
+                else:
+                    idx += 1
+            elif t == 0x3:                       # 循环
+                if sub == 0:
+                    r = (w >> 16) & 0xF
+                    regs[r] = words[pos + 1] & 0xFFFFFFFFFFFFFFFF
+                    end = self.loops.get(idx)
+                    if end is None:
+                        raise ValueError("循环不匹配")
+                    idx = (end + 1) if regs[r] == 0 else (idx + 1)
+                elif sub == 1:
+                    r = (w >> 16) & 0xF
+                    regs[r] = (regs[r] - 1) & 0xFFFFFFFFFFFFFFFF
+                    start = self.loops.get(idx)
+                    if start is None:
+                        raise ValueError("循环不匹配")
+                    idx = (start + 1) if regs[r] != 0 else (idx + 1)
+                else:
+                    idx += 1
+            elif t == 0x4:                       # 寄存器 = 常数
+                r = (w >> 16) & 0xF
+                regs[r] = (words[pos + 1] << 32) | words[pos + 2]
+                idx += 1
+            elif t == 0x5:                       # 寄存器 = 内存
+                width = sub or 4
+                m = (w >> 20) & 0xF
+                r = (w >> 16) & 0xF
+                mode = (w >> 12) & 0xF
+                sreg = (w >> 8) & 0xF
+                a40 = ((w & 0xFF) << 32) | words[pos + 1]
+                if mode == 0:
+                    at = base(m) + a40
+                elif mode == 1:
+                    at = regs[r] + a40
+                elif mode == 2:
+                    at = regs[sreg] + a40
+                elif mode == 3:
+                    at = base(m) + regs[sreg] + a40
+                else:
+                    raise ValueError("5 型加载不支持模式 %d" % mode)
+                mask = masks.get(width)
+                if not mask:
+                    raise ValueError("不支持的读取宽度 %d" % width)
+                regs[r] = load(at, width) & mask
+                idx += 1
+            elif t == 0x6:                       # 寄存地址写常数
+                width = sub or 4
+                r = (w >> 16) & 0xF
+                inc = (w >> 12) & 0xF
+                use = (w >> 8) & 0xF
+                o = (w >> 4) & 0xF
+                val = (words[pos + 1] << 32) | words[pos + 2]
+                at = regs[r] + (regs[o] if use else 0)
+                store(at, width, val)
+                if inc:
+                    regs[r] = (regs[r] + width) & 0xFFFFFFFFFFFFFFFF
+                idx += 1
+            elif t == 0x7:                       # 旧式寄存器运算
+                width = sub or 4
+                r = (w >> 16) & 0xF
+                op = (w >> 12) & 0xF
+                regs[r] = _sw_math(op, regs[r], words[pos + 1], width)
+                idx += 1
+            elif t == 0x9:                       # 寄存器运算
+                width = sub or 4
+                op = (w >> 20) & 0xF
+                r = (w >> 16) & 0xF
+                s = (w >> 12) & 0xF
+                imm = (w >> 8) & 0xF
+                s2 = (w >> 4) & 0xF
+                if imm:
+                    if width == 8:
+                        b = (words[pos + 1] << 32) | words[pos + 2]
+                    else:
+                        b = words[pos + 1]
+                else:
+                    b = regs[s2]
+                regs[r] = _sw_math(op, regs[s], b, width)
+                idx += 1
+            elif t == 0xA:                       # 寄存器写入内存
+                width = sub or 4
+                s = (w >> 20) & 0xF
+                r = (w >> 16) & 0xF
+                inc = (w >> 12) & 0xF
+                otype = (w >> 8) & 0xF
+                x = (w >> 4) & 0xF
+                a36 = ((w & 0xF) << 32) | words[pos + 1] \
+                    if otype in (2, 4, 5) else 0
+                if otype == 0:
+                    at = regs[r]
+                elif otype == 1:
+                    at = regs[r] + regs[x]
+                elif otype == 2:
+                    at = regs[r] + a36
+                elif otype == 3:
+                    at = base(x) + regs[r]
+                elif otype == 4:
+                    at = base(x) + a36
+                elif otype == 5:
+                    at = base(x) + a36 + regs[r]
+                else:
+                    raise ValueError("A 型写入不支持偏移类型 %d" % otype)
+                store(at, width, regs[s])
+                if inc:
+                    regs[r] = (regs[r] + width) & 0xFFFFFFFFFFFFFFFF
+                idx += 1
+            elif t == 0xC:
+                if sub == 0:                     # C0 寄存器条件块
+                    width = (w >> 20) & 0xF
+                    cnd = (w >> 16) & 0xF
+                    s = (w >> 12) & 0xF
+                    xtype = (w >> 8) & 0xF
+                    low = w & 0xFF
+                    bits = width if width in (1, 2, 4, 8) else 8
+                    mask = masks[bits]
+                    if xtype == 0:
+                        m = (low >> 4) & 0xF
+                        a40 = ((low & 0xF) << 32) | words[pos + 1]
+                        rhs = load(base(m) + a40, bits)
+                    elif xtype == 1:
+                        m = (low >> 4) & 0xF
+                        rhs = load(base(m) + regs[low & 0xF], bits)
+                    elif xtype == 2:
+                        rr = (low >> 4) & 0xF
+                        a40 = ((low & 0xF) << 32) | words[pos + 1]
+                        rhs = load(regs[rr] + a40, bits)
+                    elif xtype == 3:
+                        rr = (low >> 4) & 0xF
+                        rhs = load(regs[rr] + regs[low & 0xF], bits)
+                    elif xtype == 4:
+                        if bits == 8:
+                            rhs = (words[pos + 1] << 32) | words[pos + 2]
+                        else:
+                            rhs = words[pos + 1]
+                    elif xtype == 5:
+                        rhs = regs[(low >> 4) & 0xF]
+                    else:
+                        raise ValueError("C0 条件不支持操作数类型 %d" % xtype)
+                    if not _sw_cond(cnd, regs[s] & mask, rhs & mask):
+                        idx = self._cond_false_next(idx)
+                        continue
+                    idx += 1
+                elif sub == 1:                  # 保存 / 恢复寄存器
+                    d = (w >> 16) & 0xF
+                    s = (w >> 8) & 0xF
+                    op = (w >> 4) & 0xF
+                    if op == 0:
+                        regs[d] = saved[s]
+                    elif op == 1:
+                        saved[d] = regs[s]
+                    elif op == 2:
+                        saved[d] = 0
+                    elif op == 3:
+                        regs[d] = 0
+                    idx += 1
+                elif sub == 2:                  # 按掩码保存 / 恢复寄存器
+                    op = (w >> 20) & 0xF
+                    bm = w & 0xFFFF
+                    for b in range(16):
+                        if not (bm & (1 << b)):
+                            continue
+                        if op == 0:
+                            regs[b] = saved[b]
+                        elif op == 1:
+                            saved[b] = regs[b]
+                        elif op == 2:
+                            saved[b] = 0
+                        elif op == 3:
+                            regs[b] = 0
+                    idx += 1
+                elif sub == 3:                  # 静态寄存器
+                    sidx = (w >> 4) & 0xFF
+                    r = w & 0xF
+                    if sidx < 0x80:
+                        regs[r] = statics.get(sidx, 0)
+                    else:
+                        statics[sidx - 0x80] = regs[r]
+                    idx += 1
+                elif sub == 4:                  # 扩展按键条件：视为满足
+                    idx += 1
+                else:
+                    raise ValueError("暂不支持 C%X 指令" % sub)
+            elif t == 0xF:
+                idx += 1                        # 暂停 / 恢复等扩展：忽略
+            else:
+                raise ValueError("暂不支持 %X 型指令" % t)
+        return len(ops)
+
+
+def restore_switch_code_patches(n, patches):
+    """关掉 Switch 金手指时把代码补丁的原始指令写回（当前内存仍等于补丁值才写）。
+
+    返回 (已还原条数, 跳过条数)。
+    """
+    main = getattr(n, "main_addr", 0) or 0
+    restored = skipped = 0
+    for p in patches or []:
+        if p.get("hack") == p.get("original"):
+            continue
+        header = p.get("header") or 0
+        if ((header >> 16) & 0xF) != 0:
+            skipped += 1                  # R1 等寄存器相对补丁需要主代码，无法还原
+            continue
+        rel = ((header & 0xFF) << 32) | (p.get("offset") or 0)
+        addr = main + rel
+        if not main or not addr:
+            skipped += 1
+            continue
+        try:
+            cur = n.read(addr, 4)
+            if cur is None or len(cur) < 4:
+                skipped += 1
+                continue
+            if int.from_bytes(cur[:4], "little") != p.get("hack"):
+                continue
+            n.write(addr, struct.pack("<I", p.get("original") or 0))
+            restored += 1
+        except Exception:                   # noqa: BLE001
+            skipped += 1
+    return restored, skipped
+
+
+def restore_switch_cheat(n, c):
+    """恢复一条 Switch 金手指：优先写回开启时保存的原值，否则还原代码补丁。"""
+    saved = c.get("_sw_saved") or []
+    if saved:
+        restored = skipped = 0
+        for addr, raw in reversed(saved):
+            try:
+                n.write(addr, raw)
+                restored += 1
+            except Exception:                   # noqa: BLE001
+                skipped += 1
+        return restored, skipped
+    prog = c.get("_sw_prog") or SwitchCheatProgram(c.get("code") or "")
+    return restore_switch_code_patches(n, prog.patches)
+
+
+def parse_kind_code(text, kind):
+    """按项目类别解析「代码 / 地址」：开关功能多支持 expr:值 / expr<Tab>值 / expr 值。"""
+    if norm_kind(kind) == SWITCH_KIND:
+        return parse_switch_code(text)
+    return parse_project_code(text)
+
+
+def switch_has_off(c):
+    """开关类项目有没有「关闭」侧：开关看关值，ASM 看关代码。"""
+    if is_asm_kind(c.get("kind")):
+        return bool(str(c.get("off_code") or "").strip())
+    return bool(str(c.get("off_value") or "").strip())
+
+
+def switch_button_text(c):
+    """开关功能操作列按钮文字：有关闭侧且当前处于启用后，显示「关闭」。"""
+    if switch_has_off(c) and c.get("sw_on"):
+        return "关闭"
+    return "启用"
+
+
+def switch_side_type(c, enable):
+    """开关功能某一侧的写入类型：开用 type，关用 off_type（缺省跟开相同）。"""
+    on_typ = (c.get("type") if (c.get("type") in TYPES
+                                or is_byte_array_type(c.get("type")))
+              else "4 字节")
+    if enable:
+        return on_typ
+    off_typ = c.get("off_type")
+    if off_typ in TYPES or is_byte_array_type(off_typ):
+        return off_typ
+    return on_typ
+
+
+def switch_side_expr(c, enable):
+    """开关功能某一侧的指针表达式：关代码为空时和开共用同一个地址。"""
+    on_expr = str(c.get("expr") or "").strip()
+    if enable:
+        return on_expr
+    return str(c.get("off_expr") or "").strip() or on_expr
+
+
+def asm_side_writes(c, enable):
+    """多代码开关（ASM）某一侧的写入列表（按代码文本懒解析）。"""
+    key = "on_writes" if enable else "off_writes"
+    raw = c.get("code") if enable else c.get("off_code")
+    code = str(raw or "").strip()
+    arr = c.get(key)
+    if isinstance(arr, list) and (arr or not code):
+        return arr
+    writes = []
+    if code:
+        parsed, err = parse_asm_code(code)
+        if not err:
+            writes = parsed
+    c[key] = writes
+    return writes
+
+
 def trim_project_code(text, kind="数值读取"):
     """多段地址 / 表达式只保留第一段。
 
     金手指代码：保留第一段指针链；数值读取会去掉最后的写入行。
     普通表达式：只保留第一行。
+    多代码开关（ASM）：保留全部行（清理注释 / 空行 / 行首尾空白）。
     """
     raw = str(text or "")
     lines = []
@@ -729,6 +1613,8 @@ def trim_project_code(text, kind="数值读取"):
             lines.append(s)
     if not lines:
         return raw
+    if is_asm_kind(kind) or is_switch_cheat_kind(kind):
+        return "\n".join(lines)
     if not all(all(CODE_WORD.match(t) for t in ln.split()) for ln in lines):
         # main+ / heap+ / [[...]] 这类表达式：只留第一行
         return lines[0]
@@ -775,21 +1661,77 @@ def entry_from_dict(it, fallback_name="项目", default_hex=True):
     kind = norm_kind(raw_kind)
     expr = str(it.get("expr") or "").strip()
     code = str(it.get("code") or "").strip()
-    if code:
-        code = trim_project_code(code, kind)
-        got_expr, _sz, _val, _is, cerr = parse_project_code(code)
-        if not cerr and (_is or not expr):
-            expr = got_expr
-    if not expr:
-        return None
+    off_code = str(it.get("off_code") or "").strip()
+    off_expr = str(it.get("off_expr") or "").strip()
+    hexv = it.get("hex")
+    if not isinstance(hexv, bool):
+        hexv = bool(default_hex)
+    if kind == SWITCH_CHEAT_KIND:
+        code = trim_project_code(
+            str(it.get("code") or it.get("expr") or "").strip(), kind)
+        if not code:
+            return None
+        try:
+            prog = SwitchCheatProgram(code)
+        except ValueError:
+            return None
+        return {
+            "name": str(it.get("name") or prog.title or fallback_name),
+            "kind": kind, "expr": "", "type": "4 字节", "hex": hexv,
+            "show_text": False, "value": "", "code": code,
+            "on_value": "", "off_value": "", "off_code": "",
+            "off_expr": "", "off_type": "", "on_writes": [],
+            "off_writes": [], "options": [], "sel": 0, "mode": "",
+            "on": False, "sw_on": False, "addr_ok": None, "addr_err": "",
+        }
+    on_writes, off_writes = [], []
+    if kind == ASM_KIND:
+        if code:
+            code = trim_project_code(code, kind)
+            got_writes, cerr = parse_asm_code(code)
+            if not cerr:
+                on_writes = got_writes
+        elif expr:
+            got_writes, cerr = parse_asm_code(expr)
+            if not cerr:
+                on_writes = got_writes
+        if not on_writes:
+            return None
+        if not expr:
+            expr = on_writes[0]["expr"]
+        if off_code:
+            off_code = trim_project_code(off_code, kind)
+            got_off, oerr = parse_asm_code(off_code)
+            if not oerr:
+                off_writes = got_off
+            else:
+                off_code = ""
+    else:
+        if code:
+            code = trim_project_code(code, kind)
+            if kind == SWITCH_KIND:
+                got_expr, _sz, _val, _is, cerr = parse_switch_code(code)
+            else:
+                got_expr, _sz, _val, _is, cerr = parse_project_code(code)
+            if not cerr and (_is or not expr):
+                expr = got_expr
+        if not expr:
+            return None
+    off_size, off_code_val = 0, None
+    if kind == SWITCH_KIND and off_code:
+        off_code = trim_project_code(off_code, kind)
+        got_off, off_size, off_code_val, _ois, oerr = parse_switch_code(off_code)
+        if not oerr and not off_expr:
+            off_expr = got_off
     typ = it.get("type") if it.get("type") in TYPES else "4 字节"
+    if kind == ASM_KIND and on_writes:
+        wt = on_writes[0].get("type")
+        if wt in TYPES:
+            typ = wt
     mode = (it.get("mode") if it.get("mode") in MODES
             else ("锁定" if raw_kind == "下拉列表" else "修改"))
     if kind != "数值修改/锁定":
         mode = ""
-    hexv = it.get("hex")
-    if not isinstance(hexv, bool):
-        hexv = bool(default_hex)
     opts = []
     for o in (it.get("options") or []):
         if isinstance(o, dict) and str(o.get("value") or "").strip():
@@ -801,16 +1743,49 @@ def entry_from_dict(it, fallback_name="项目", default_hex=True):
         sel = 0
     if not 0 <= sel < len(opts):
         sel = 0
+    value = str(it.get("value") or "0")
+    on_value = str(it.get("on_value") or "")
+    off_value = str(it.get("off_value") or "")
+    off_type = str(it.get("off_type") or "")
+    if kind == SWITCH_KIND:
+        if not on_value and str(it.get("value") or "") != "":
+            on_value = value
+        value = on_value
+        if off_code_val is not None and off_size and not off_value:
+            off_value = hexs(off_code_val, off_size) if hexv else str(off_code_val)
+        if not (off_type in TYPES or is_byte_array_type(off_type)):
+            if off_size and off_value:
+                off_type = TYPE_NAME_OF.get(off_size, typ)
+            elif off_value:
+                off_type = typ
+            else:
+                off_type = ""
+        if not off_value:
+            off_code, off_expr, off_type = "", "", ""
+    elif kind == ASM_KIND:
+        value = ""
+        on_value = off_value = ""
+        off_expr = off_type = ""
+        if not off_writes:
+            off_code = ""
+    else:
+        off_code = off_expr = off_type = ""
     return {
         "name": str(it.get("name") or fallback_name),
         "kind": kind, "expr": expr, "type": typ,
         "hex": hexv,
         "show_text": bool(it.get("show_text")),
-        "value": str(it.get("value") or "0"),
+        "value": value,
         "code": code,
-        "on_value": str(it.get("on_value") or ""),
-        "off_value": str(it.get("off_value") or ""),
+        "on_value": on_value,
+        "off_value": off_value,
+        "off_code": off_code if is_switch_kind(kind) else "",
+        "off_expr": off_expr if kind == SWITCH_KIND else "",
+        "off_type": off_type if kind == SWITCH_KIND else "",
+        "on_writes": on_writes,
+        "off_writes": off_writes,
         "options": opts, "sel": sel, "mode": mode, "on": False,
+        "sw_on": False, "addr_ok": None, "addr_err": "",
     }
 
 
@@ -820,16 +1795,28 @@ def entry_to_dict(c):
     mode = c.get("mode") if c.get("mode") in MODES else "修改"
     if kind != "数值修改/锁定":
         mode = ""
+    off_code = c.get("off_code") or ""
+    off_expr = c.get("off_expr") or ""
+    off_type = c.get("off_type") or ""
+    if not is_switch_kind(kind):
+        off_code = off_expr = off_type = ""
+    elif kind == ASM_KIND:
+        off_expr = off_type = ""
+    value = c.get("value") or ("" if kind in (ASM_KIND, SWITCH_CHEAT_KIND)
+                                else "0")
     return {"name": c.get("name") or "项目",
             "kind": kind,
             "expr": c.get("expr") or "",
             "type": c.get("type") if c.get("type") in TYPES else "4 字节",
             "hex": c.get("hex") if isinstance(c.get("hex"), bool) else True,
             "show_text": bool(c.get("show_text")),
-            "value": c.get("value") or "0",
+            "value": value,
             "code": c.get("code") or "",
             "on_value": c.get("on_value") or "",
             "off_value": c.get("off_value") or "",
+            "off_code": off_code,
+            "off_expr": off_expr,
+            "off_type": off_type,
             "options": c.get("options") or [],
             "sel": c.get("sel") if isinstance(c.get("sel"), int) else 0,
             "mode": mode}
@@ -1009,6 +1996,10 @@ def save_nct(path, cheats, tid=0, bid="", columns=None, datasets=None):
         if kind == "数值修改/锁定":
             attrs["mode"] = c.get("mode") if c.get("mode") in MODES else "修改"
             attrs["inputHex"] = ("1" if c.get("hex") is not False else "0")
+        if kind == SWITCH_KIND and switch_has_off(c):
+            off_typ = c.get("off_type")
+            if off_typ in TYPES or is_byte_array_type(off_typ):
+                attrs["offType"] = off_typ
         lv = level_of(c)
         if lv:
             attrs["level"] = str(lv)
@@ -1025,6 +2016,12 @@ def save_nct(path, cheats, tid=0, bid="", columns=None, datasets=None):
             c.get("code") or c.get("expr") or "",
             c.get("kind") or KINDS[0])
         ET.SubElement(p, "Code").text = code_text
+        if is_switch_kind(kind):
+            off_src = str(c.get("off_code") or c.get("off_expr") or "")
+            off_code_text = (trim_project_code(off_src, kind)
+                             if off_src.strip() else "")
+            if off_code_text:
+                ET.SubElement(p, "OffCode").text = off_code_text
         if not (kind == "数值修改/锁定" and c.get("options")):
             ET.SubElement(p, "Value").text = str(c.get("value") or "")
         for tag, key in (("OnValue", "on_value"),
@@ -1166,29 +2163,110 @@ def load_nct(path, meta=None):
                     pass
         # Code 支持 main+ / heap+ 表达式和大气层金手指代码；
         # 旧 NCT 只有 <Expr> 时就拿 Expr 当 Code 用。
+        # 开关功能还支持 expr:值 / expr<Tab>值 / expr 空格式值 和 <OffCode>。
         code = trim_project_code(
             (p.findtext("Code") or p.findtext("Expr") or "").strip(), kind)
         if not code:
             continue
-        expr, _sz, _val, _is_code, perr = parse_project_code(code)
+        if kind == SWITCH_CHEAT_KIND:
+            try:
+                SwitchCheatProgram(code)
+            except ValueError as e:
+                raise ValueError("项目 %r 的金手指代码无效：%s"
+                                 % (p.get("name") or "项目", e))
+            expr = ""
+            on_writes = []
+            off_writes = []
+            perr = ""
+        elif kind == ASM_KIND:
+            on_writes, perr = parse_asm_code(code)
+            expr = on_writes[0]["expr"] if on_writes else ""
+            if not perr and on_writes:
+                wt = on_writes[0].get("type")
+                if wt in TYPES:
+                    typ = wt
+        else:
+            on_writes = []
+            expr, _sz, _val, _is_code, perr = parse_kind_code(code, kind)
         if perr:
             raise ValueError("项目 %r 的代码无效：%s"
                              % (p.get("name") or "项目", perr))
+        off_code, off_expr, off_type = "", "", ""
+        off_size, off_code_val = 0, None
+        off_writes = []
+        if is_switch_kind(kind):
+            off_code = trim_project_code(
+                (p.findtext("OffCode") or "").strip(), kind)
+            if off_code:
+                if kind == ASM_KIND:
+                    off_writes, oerr = parse_asm_code(off_code)
+                    if oerr:
+                        raise ValueError("项目 %r 的关代码无效：%s"
+                                         % (p.get("name") or "项目", oerr))
+                else:
+                    off_expr, off_size, off_code_val, _ois, oerr = parse_switch_code(off_code)
+                    if oerr:
+                        raise ValueError("项目 %r 的关代码无效：%s"
+                                         % (p.get("name") or "项目", oerr))
         mode = (p.get("mode") if p.get("mode") in MODES
                 else ("锁定" if raw_kind == "下拉列表" else "修改"))
         if kind != "数值修改/锁定":
             mode = ""
+        hexv = (p.get("hex") or "1") not in ("0", "false", "False")
+        if kind == SWITCH_KIND:
+            if not value_text.strip():
+                value_text = p.findtext("OnValue") or ""
+            on_text = p.findtext("OnValue") or ""
+            if not on_text.strip():
+                on_text = value_text
+            value_text = on_text
+            off_text = p.findtext("OffValue") or ""
+            if off_code_val is not None and off_size and not off_text.strip():
+                off_text = hexs(off_code_val, off_size) if hexv else str(off_code_val)
+            raw_off_typ = str(p.get("offType") or "")
+            if not (raw_off_typ in TYPES or is_byte_array_type(raw_off_typ)):
+                if off_size and off_text.strip():
+                    raw_off_typ = TYPE_NAME_OF.get(off_size, typ)
+                elif off_text.strip():
+                    raw_off_typ = typ
+                else:
+                    raw_off_typ = ""
+            if not off_text.strip():
+                off_code, off_expr, raw_off_typ = "", "", ""
+            off_type = raw_off_typ
+        elif kind == ASM_KIND:
+            value_text = ""
+            on_text = ""
+            off_text = ""
+            off_expr = off_type = ""
+            if not off_writes:
+                off_code = ""
+        elif kind == SWITCH_CHEAT_KIND:
+            value_text = ""
+            on_text = ""
+            off_text = ""
+            off_writes = []
+        else:
+            off_text = p.findtext("OffValue") or ""
+            on_text = ""
+            off_writes = []
         c = {
             "name": p.get("name") or "项目",
             "kind": kind, "type": typ,
-            "hex": (p.get("hex") or "1") not in ("0", "false", "False"),
+            "hex": hexv,
             "show_text": (p.get("showText") or "0") in ("1", "true", "True"),
             "expr": expr,
             "code": code,
             "value": value_text,
-            "on_value": p.findtext("OnValue") or "",
-            "off_value": p.findtext("OffValue") or "",
+            "on_value": (on_text if kind == SWITCH_KIND else ""),
+            "off_value": off_text,
+            "off_code": off_code,
+            "off_expr": off_expr,
+            "off_type": off_type,
+            "on_writes": on_writes,
+            "off_writes": off_writes,
             "options": opts, "sel": sel, "mode": mode, "on": False,
+            "sw_on": False, "addr_ok": None, "addr_err": "",
             "data_ref": ref,
             "color": norm_color(p.get("color")),
         }
@@ -1196,7 +2274,7 @@ def load_nct(path, meta=None):
             c["level"] = max(0, int(p.get("level") or 0))
         except ValueError:
             c["level"] = 0
-        if expr:
+        if expr or kind == SWITCH_CHEAT_KIND:
             items.append(c)
     normalize_levels(items)
     return items
@@ -1614,8 +2692,8 @@ class Nx(object):
     def read(self, addr, size, strict=False):
         """读 addr 起 size 字节 → (data, err)。
 
-        必须串行（@_atomic）：一条 TCP 连接只有一份接收缓冲，锁值循环、日志
-        定时读、BID 扫描、用户点「读取一次」都会同时进来；不发锁的话两个线程
+        必须串行（@_atomic）：一条 TCP 连接只有一份接收缓冲，锁值循环、
+        自动刷新、BID 扫描、用户点「读取一次」都会同时进来；不发锁的话两个线程
         会拿到对方的应答，表现为「读 0x… 失败」/指针链莫名其妙断掉。
 
         每 8 KB 一块 [Result + flag + len (+ pos + RLE)]，收尾还有一个 Result；
@@ -1991,6 +3069,70 @@ class Botbase(object):
 GDB_HEX_RE = re.compile(r"^[0-9A-Fa-f]*$")
 GDB_RANGE_RE = re.compile(r"(?:0x)?([0-9A-Fa-f]+)\s*-\s*(?:0x)?([0-9A-Fa-f]+)\s+(\S+)(.*)")
 
+# ---- 模拟器直读：fastmem 内存镜像 + ReadProcessMemory（和 NxSearch.pyw 一致） ----
+k32 = None
+if wt is not None:
+    try:
+        k32 = ctypes.WinDLL("kernel32", use_last_error=True)
+    except (AttributeError, OSError):
+        k32 = None
+if k32 is not None:
+    class _PROCESSENTRY32W(ctypes.Structure):
+        _fields_ = (("dwSize", wt.DWORD), ("cntUsage", wt.DWORD),
+                    ("th32ProcessID", wt.DWORD),
+                    ("th32DefaultHeapID", ctypes.POINTER(ctypes.c_ulong)),
+                    ("th32ModuleID", wt.DWORD), ("cntThreads", wt.DWORD),
+                    ("th32ParentProcessID", wt.DWORD),
+                    ("pcPriClassBase", ctypes.c_long), ("dwFlags", wt.DWORD),
+                    ("szExeFile", ctypes.c_wchar * 260))
+
+    k32.ReadProcessMemory.argtypes = (wt.HANDLE, ctypes.c_void_p,
+                                      ctypes.c_void_p, ctypes.c_size_t,
+                                      ctypes.POINTER(ctypes.c_size_t))
+    k32.ReadProcessMemory.restype = wt.BOOL
+    k32.WriteProcessMemory.argtypes = (wt.HANDLE, ctypes.c_void_p,
+                                       ctypes.c_void_p, ctypes.c_size_t,
+                                       ctypes.POINTER(ctypes.c_size_t))
+    k32.WriteProcessMemory.restype = wt.BOOL
+    k32.OpenProcess.argtypes = (wt.DWORD, wt.BOOL, wt.DWORD)
+    k32.OpenProcess.restype = wt.HANDLE
+    k32.CloseHandle.argtypes = (wt.HANDLE,)
+    k32.CloseHandle.restype = wt.BOOL
+    k32.CreateToolhelp32Snapshot.argtypes = (wt.DWORD, wt.DWORD)
+    k32.CreateToolhelp32Snapshot.restype = wt.HANDLE
+    k32.Process32FirstW.argtypes = (wt.HANDLE, ctypes.POINTER(_PROCESSENTRY32W))
+    k32.Process32FirstW.restype = wt.BOOL
+    k32.Process32NextW.argtypes = (wt.HANDLE, ctypes.POINTER(_PROCESSENTRY32W))
+    k32.Process32NextW.restype = wt.BOOL
+
+
+def find_process(*names):
+    """按 exe 名找模拟器进程（Task Manager 里那个名字），返回 (pid, exe) 或 (0, "")。"""
+    if k32 is None:
+        return 0, ""
+    TH32CS_SNAPPROCESS = 0x2
+    snap = k32.CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0)
+    if not snap or snap == wt.HANDLE(-1).value:
+        return 0, ""
+    entry = _PROCESSENTRY32W()
+    entry.dwSize = ctypes.sizeof(_PROCESSENTRY32W)
+    want = [n.lower() for n in names]
+    found = (0, "")
+    try:
+        ok = k32.Process32FirstW(snap, ctypes.byref(entry))
+        while ok:
+            exe = entry.szExeFile
+            low = exe.lower()
+            if low in want or (not found[0] and any(low.startswith(w.split(".")[0])
+                                                    for w in want)):
+                found = (entry.th32ProcessID, exe)
+                if low in want:
+                    break
+            ok = k32.Process32NextW(snap, ctypes.byref(entry))
+    finally:
+        k32.CloseHandle(snap)
+    return found
+
 
 class GdbEmu(object):
     """eden / yuzu 系模拟器的 GDB Remote Serial Protocol 客户端。
@@ -2002,6 +3144,10 @@ class GdbEmu(object):
     GDB_PORT = GDB_PORT
     PACKET = 0x4000          # qSupported 报的 PacketSize=4000（16 KB）
     MAIN_MIN = 0x10000       # 小于 64 KB 的可执行段是 rtld，不算主程序
+    PROC_NAMES = ("eden.exe", "yuzu.exe", "lichii.exe", "eglantine.exe",
+                  "ryujinx.exe", "sudachi.exe", "suyu.exe")
+    WAIT_MAP_SEC = 12.0      # 放行后等映射稳定（着色器加载）的最长时间
+    WAIT_MAP_STABLE = 3      # 连续这么多次映射数量不变就认为加载完了
 
     kind = "emu"
     name = "模拟器 GDB"
@@ -2024,6 +3170,14 @@ class GdbEmu(object):
         self.regions = []
         self.diag = []
         self.running = True
+        self._resumed = False
+        self._code = []
+        self.host_base = 0
+        self.guest_size = 1 << 39
+        self.hproc = None
+        self.pid_host = 0
+        self.proc_name = ""
+        self.mirror_note = ""
         try:
             self.sock = socket.create_connection((host, port), timeout=timeout)
         except OSError as e:
@@ -2039,6 +3193,9 @@ class GdbEmu(object):
                 self.command(cmd, timeout=t)
             except LinkError:
                 pass
+        self._open_mirror()
+        if self.hproc:
+            self.name = "模拟器直读"
 
     # ---------- RSP
     def _send(self, payload):
@@ -2118,6 +3275,7 @@ class GdbEmu(object):
             except OSError:
                 pass
         self.running = True
+        self._resumed = True
 
     def _ensure_running(self):
         if getattr(self, "running", True) is False:
@@ -2136,7 +3294,69 @@ class GdbEmu(object):
             return addr - 0x100000000
         return addr
 
-    # ---------- 内存（和 switch_memlink_demo 的 GdbLink 一样：GDB 包直读）
+    # ---------- 直读镜像（fastmem + ReadProcessMemory） ----------
+    def _open_mirror(self):
+        """monitor get fastmem 拿宿主内存镜像，用 ReadProcessMemory 直读模拟器内存。"""
+        self.host_base = 0
+        self.guest_size = 1 << 39
+        self.hproc = None
+        self.pid_host = 0
+        self.proc_name = ""
+        self.mirror_note = ""
+        if k32 is None:
+            self.mirror_note = "当前系统不支持直读镜像（无 kernel32）"
+            return
+        text = self.monitor("get fastmem") or self.monitor("fastmem")
+        m = re.search(r"(?:0x)?([0-9A-Fa-f]{6,})\s*-\s*(?:0x)?([0-9A-Fa-f]{6,})",
+                      text)
+        if not m:
+            self.mirror_note = ("模拟器不支持 fastmem（拿不到内存镜像地址）：%s"
+                                % (text.strip()[:160] or "没有回包"))
+            return
+        self.host_base = int(m.group(1), 16)
+        self.guest_size = max(1, int(m.group(2), 16) - self.host_base)
+        pid, exe = find_process(*self.PROC_NAMES)
+        if not pid:
+            self.mirror_note = ("找不到模拟器进程（%s）——直读需要打开模拟器的进程"
+                                % " / ".join(self.PROC_NAMES[:3]))
+            return
+        h = k32.OpenProcess(0x0400 | 0x0010 | 0x0020 | 0x0008, False, pid)
+        if not h:
+            self.mirror_note = ("OpenProcess(%s, pid=%d) 失败：%d"
+                                % (exe, pid, ctypes.get_last_error()))
+            return
+        self.hproc, self.pid_host, self.proc_name = h, pid, exe
+        self.mirror_note = "直读镜像 0x%X（%s pid %d）" % (self.host_base, exe, pid)
+
+    def _in_code(self, addr, size):
+        for a, b in self._code:
+            if addr < b and a < addr + size:
+                return True
+        return False
+
+    def _rpm(self, addr, n):
+        """ReadProcessMemory 读镜像；失败返回 None，由调用方退回 GDB。"""
+        if not self.hproc or n <= 0:
+            return None
+        addr = self._xlate(addr)
+        if addr < 0 or addr + n > self.guest_size:
+            return None
+        tls = getattr(self, "_tls", None)
+        if tls is None:
+            tls = self._tls = threading.local()
+        buf = getattr(tls, "buf", None)
+        if buf is None or len(buf) < n:
+            buf = ctypes.create_string_buffer(max(n, 0x10000))
+            tls.buf = buf
+        got = ctypes.c_size_t()
+        ok = k32.ReadProcessMemory(self.hproc,
+                                   ctypes.c_void_p(self.host_base + addr),
+                                   buf, n, ctypes.byref(got))
+        if not ok or got.value != n:
+            return None
+        return ctypes.string_at(ctypes.addressof(buf), n)
+
+    # ---------- 内存（有直读镜像走 RPM，失败再退回 GDB 包） ----------
     def _read_at(self, addr, size, chunk=0x1000):
         out = bytearray()
         while len(out) < size:
@@ -2150,7 +3370,7 @@ class GdbEmu(object):
                 raise LinkError("读 0x%X 失败：回包不是十六进制" % (addr + len(out)))
         return bytes(out)
 
-    def read(self, addr, size):
+    def _gdb_read(self, addr, size):
         """先按给的地址读；失败且是逻辑堆地址时，再换 alias 试一次。"""
         try:
             return self._read_at(addr, size)
@@ -2159,6 +3379,12 @@ class GdbEmu(object):
             if alt == addr:
                 raise
             return self._read_at(alt, size)
+
+    def read(self, addr, size):
+        data = self._rpm(addr, size)
+        if data is not None:
+            return data
+        return self._gdb_read(addr, size)
 
     def _write_at(self, addr, data, chunk=0x400):
         data = bytes(data)
@@ -2171,7 +3397,7 @@ class GdbEmu(object):
                 raise LinkError("写 0x%X 失败：%r" % (addr + done, r[:40]))
             done += len(part)
 
-    def write(self, addr, data):
+    def _gdb_write(self, addr, data):
         try:
             self._write_at(addr, data)
         except LinkError:
@@ -2179,6 +3405,20 @@ class GdbEmu(object):
             if alt == addr:
                 raise
             self._write_at(alt, data)
+
+    def write(self, addr, data):
+        data = bytes(data)
+        if self.hproc and not self._in_code(addr, len(data)):
+            x = self._xlate(addr)
+            if 0 <= x and x + len(data) <= self.guest_size:
+                buf = ctypes.create_string_buffer(data, len(data))
+                wrote = ctypes.c_size_t()
+                ok = k32.WriteProcessMemory(
+                    self.hproc, ctypes.c_void_p(self.host_base + x),
+                    buf, len(data), ctypes.byref(wrote))
+                if ok and wrote.value == len(data):
+                    return
+        self._gdb_write(addr, data)
 
     # ---------- 映射
     def mappings(self):
@@ -2303,12 +3543,10 @@ class GdbEmu(object):
             time.sleep(interval)
         raise LinkError("等游戏加载超时（%d 秒，%s）" % (timeout, last))
 
-    # ---------- 准备
+    # ---------- 准备（和 NxSearch.pyw 的模拟器连接方式一致） ----------
     def prepare(self, note=None):
         self.diag = []
-        # 和 switch_memlink_demo 的 GdbLink 一样：连上先放行。stub 连上时目标是停着的，
-        # 不放行的话，还没加载完的游戏永远不会继续加载（等 main 会超时）。
-        self._continue()
+        # 连上时游戏通常停在 GDB stub 的初始挂起处：先在暂停状态查 main / info / 映射
         self.wait_main(note=note)
         self.diag.append("主模块 0x%X" % self.main_addr)
         self._info()
@@ -2317,7 +3555,26 @@ class GdbEmu(object):
                          % ("%016X" % self.tid if self.tid else "-",
                             self.heap_addr, self.heap_end, self.alias_addr))
         self.diag.append("枚举到 %d 段映射" % len(regs))
-        self._ensure_running()      # monitor 命令可能又把 CPU 挂住：最后再放行一次
+        self._ensure_running()      # 枚举完再放行一次
+        # 刚放行的游戏还在加载（着色器等），映射会一段段多出来；
+        # 等到连续几次数量不变再用，免得用户还得重连一次才看到全部映射。
+        last, stable = -1, 0
+        end = time.time() + self.WAIT_MAP_SEC
+        while time.time() < end:
+            regs = self.all_regions(refresh=True)
+            if len(regs) == last:
+                stable += 1
+                if stable >= self.WAIT_MAP_STABLE:
+                    break
+            else:
+                stable, last = 0, len(regs)
+            if note:
+                note("等待游戏加载完…（映射 %d 段）" % len(regs))
+            time.sleep(0.6)
+        self._code = [(r.addr, r.end) for r in regs if r.perm & 4]
+        if self.mirror_note:
+            self.diag.append(self.mirror_note)
+        self._ensure_running()      # 上面又枚举了好几轮映射，最后再放行一次
         return self.pid, regs
 
     def build_bid(self):
@@ -2333,10 +3590,13 @@ class GdbEmu(object):
             tried += 1
             if tried > 4:
                 break
-            if end - start < 0x200:
+            size = end - start
+            if size < 0x200:
                 continue
+            # build-id note 在段末尾附近，不一定正好落在最后 0x200 字节
+            window = min(size, 0x10000)
             try:
-                tail = self.read(end - 0x200, 0x200)
+                tail = self.read(end - window, window)
             except LinkError:
                 continue
             bid = bid_from_note(tail)
@@ -2349,19 +3609,25 @@ class GdbEmu(object):
         return 0
 
     def close(self):
-        """先放行再 detach：目标还停着就 detach，eden 的 stub 线程会退出。"""
+        """关连接：先收掉直读句柄；目标还停着先放行，再 detach。"""
+        if self.hproc:
+            try:
+                k32.CloseHandle(self.hproc)
+            except (OSError, AttributeError):
+                pass
+            self.hproc = None
         try:
-            self._continue()
-        except (LinkError, OSError):
+            if self.sock:
+                if not self._resumed:
+                    self._continue()
+                try:
+                    self.command("D", timeout=1.0)
+                except (LinkError, OSError):
+                    pass
+                self.sock.close()
+        except (OSError, AttributeError):
             pass
-        try:
-            self.command("D", timeout=1.0)
-        except (LinkError, OSError):
-            pass
-        try:
-            self.sock.close()
-        except OSError:
-            pass
+        self.sock = None
 
 
 def heap_base_of(n):
@@ -3115,9 +4381,11 @@ class DataSetDialog(object):
 class EditDialog(object):
     """添加 / 编辑一个项目。
 
-    类别：数值读取 / 数值修改/锁定 / 开关功能。
+    类别：数值读取 / 数值修改/锁定 / 开关功能 / 多代码开关（ASM）。
     代码 / 地址支持指针表达式（main+ / heap+ / [[...]]）和大气层金手指格式
     （04000000 0050A1B2 00000003，取第一条 0 型静态写入）。
+    开关功能：左关、右开两个代码 / 地址输入，支持 expr<Tab>值 / expr:值 /
+    expr 值，自动按代码字节长度确定类型并把值填进数值。
     """
 
     def __init__(self, app, row=None, prefill=None):
@@ -3135,6 +4403,7 @@ class EditDialog(object):
         f = ttk.Frame(self.win, padding=(16, 14, 16, 12))
         f.pack(fill="both", expand=True)
         f.columnconfigure(1, weight=1)
+        self._body = f
 
         ttk.Label(f, text="描述").grid(row=0, column=0, sticky="w", pady=4)
         self.e_name = ttk.Entry(f, width=34)
@@ -3146,18 +4415,21 @@ class EditDialog(object):
         self.kind = ttk.Combobox(krow, values=KINDS, width=16, state="readonly")
         self.kind.pack(side="left", padx=(6, 22))
         self.kind.bind("<<ComboboxSelected>>", lambda e: self._sync_kind())
-        ttk.Label(krow, text="类型").pack(side="left")
-        self.e_type = ttk.Combobox(krow, values=TYPES, width=12, state="readonly")
+        self.type_box = ttk.Frame(krow)
+        self.type_box.pack(side="left")
+        self.l_type = ttk.Label(self.type_box, text="类型")
+        self.l_type.pack(side="left")
+        self.e_type = ttk.Combobox(self.type_box, values=TYPES, width=12, state="readonly")
         self.e_type.pack(side="left", padx=(6, 0))
         self.e_type.set("4 字节")
         self.e_type.bind("<<ComboboxSelected>>", lambda e: self._type_changed())
-        self.l_len = ttk.Label(krow, text="长度")
-        self.e_len = ttk.Entry(krow, width=5)
+        self.l_len = ttk.Label(self.type_box, text="长度")
+        self.e_len = ttk.Entry(self.type_box, width=5)
         self.e_len.insert(0, "8")
         default_hex = True
         self.var_hex = tk.BooleanVar(value=default_hex)
         self._hex_prev = bool(default_hex)
-        self.cb_hex = ttk.Checkbutton(krow, text="HEX",
+        self.cb_hex = ttk.Checkbutton(self.type_box, text="HEX",
                                       variable=self.var_hex,
                                       command=self._hex_changed)
         self.cb_hex.pack(side="left", padx=(14, 0))
@@ -3168,27 +4440,51 @@ class EditDialog(object):
         self._hex_saved = None
         self._type_saved = None
 
-        ttk.Label(f, text="代码 / 地址").grid(row=2, column=0, columnspan=2,
-                                              sticky="w", pady=(6, 0))
-        self.e_code = tk.Text(f, height=4, width=40, font=UI_FONT, wrap="none",
-                              borderwidth=0, relief="flat", undo=True,
-                              highlightthickness=1,
-                              highlightbackground=EDGE_LINE,
-                              highlightcolor=BRAND_LIGHT, padx=4, pady=3)
-        self.e_code.grid(row=3, column=0, columnspan=2, sticky="we", pady=(2, 4))
+        self.l_code = ttk.Label(f, text="代码 / 地址")
+        self.l_code.grid(row=2, column=0, columnspan=2,
+                         sticky="w", pady=(6, 0))
+        self.e_code_wrap, self.e_code, self.e_code_sb = self._make_code_text(f)
+        self.e_code_wrap.grid(row=3, column=0, columnspan=2, sticky="we",
+                              pady=(2, 4))
         self.e_code.bind("<KeyRelease>", lambda e: self._preview_soon())
         self.e_code.bind("<<Paste>>", lambda e: self._preview_soon())
         self.e_code.bind("<FocusOut>", lambda e: self._preview())
 
-        self.l_value = ttk.Label(f, text="锁定值")
-        self.l_value.grid(row=4, column=0, sticky="w", pady=4)
-        self.e_value = ttk.Entry(f, width=34, font=UI_FONT)
-        self.e_value.grid(row=4, column=1, sticky="we", padx=(8, 0), pady=4)
+        # 修改值：和开关功能数值框同款（前缀标签在框内，与代码框对齐）
+        self.e_value_box, self.e_value, self.l_value = self._make_value_field(
+            self.e_code_wrap, label="修改值")
+        self.e_value_box.grid(row=1, column=0, sticky="we", pady=(3, 0))
 
-        self.l_off = ttk.Label(f, text="关值")
-        self.l_off.grid(row=5, column=0, sticky="w", pady=4)
-        self.e_off = ttk.Entry(f, width=34, font=UI_FONT)
-        self.e_off.grid(row=5, column=1, sticky="we", padx=(8, 0), pady=4)
+        # 开关功能：左右两个输入，左关（选填）、右开（必填）
+        self.sw_frame = ttk.Frame(f)
+        self.sw_frame.columnconfigure(0, weight=1, uniform="sw")
+        self.sw_frame.columnconfigure(1, weight=1, uniform="sw")
+        self.l_sw_off = ttk.Label(self.sw_frame, text="代码/地址 关闭（选填）")
+        self.l_sw_off.grid(row=0, column=0, sticky="w", padx=(0, 5))
+        self.l_sw_on = ttk.Label(self.sw_frame, text="代码/地址 开启（必填）")
+        self.l_sw_on.grid(row=0, column=1, sticky="w", padx=(5, 0))
+
+        self.sw_off_wrap, self.sw_off_code, self.sw_off_sb = \
+            self._make_code_text(self.sw_frame, height=3)
+        self.sw_off_wrap.grid(row=1, column=0, sticky="we", padx=(0, 5),
+                              pady=(2, 0))
+        self.sw_on_wrap, self.sw_on_code, self.sw_on_sb = \
+            self._make_code_text(self.sw_frame, height=3)
+        self.sw_on_wrap.grid(row=1, column=1, sticky="we", padx=(5, 0),
+                             pady=(2, 0))
+        for w, which in ((self.sw_on_code, "on"),
+                         (self.sw_off_code, "off")):
+            w.bind("<KeyRelease>", lambda e, k=which: self._preview_soon(k))
+            w.bind("<<Paste>>", lambda e, k=which: self._preview_soon(k))
+            w.bind("<FocusOut>", lambda e, k=which: self._preview(k))
+
+        self.sw_off_row, self.sw_off_value, self.l_sw_off_val = \
+            self._make_value_field(self.sw_off_wrap)
+        self.sw_off_row.grid(row=1, column=0, sticky="we", pady=(3, 0))
+        self.sw_on_row, self.sw_on_value, self.l_sw_on_val = \
+            self._make_value_field(self.sw_on_wrap)
+        self.sw_on_row.grid(row=1, column=0, sticky="we", pady=(3, 0))
+        self._sw_off_type = ""
 
         self.var_data = tk.BooleanVar(value=False)
         self.var_text = tk.BooleanVar(value=False)
@@ -3240,8 +4536,6 @@ class EditDialog(object):
             self.kind.set(kind)
             if data.get("mode") in MODES:
                 self.var_mode.set(data["mode"])
-            self.e_code.insert("1.0", trim_project_code(
-                data.get("code") or data.get("expr") or "", kind))
             raw_typ = str(data.get("type") or "4 字节")
             if is_byte_array_type(raw_typ):
                 self.e_type.set(BYTE_ARRAY)
@@ -3249,15 +4543,29 @@ class EditDialog(object):
                 self.e_len.insert(0, str(byte_array_size(raw_typ) or 8))
             else:
                 self.e_type.set(raw_typ if raw_typ in TYPES else "4 字节")
-            self.e_value.insert(0, data.get("value") or "")
-            self.e_off.insert(0, data.get("off_value") or "0000")
+            code_src = data.get("code") or data.get("expr") or ""
+            if is_switch_kind(kind):
+                self.sw_on_code.insert("1.0",
+                                       trim_project_code(code_src, kind))
+                off_src = data.get("off_code") or data.get("off_expr") or ""
+                self.sw_off_code.insert("1.0",
+                                        trim_project_code(off_src, kind))
+                if kind == SWITCH_KIND:
+                    self.sw_on_value.insert(
+                        0, str(data.get("on_value") or data.get("value") or ""))
+                    self.sw_off_value.insert(0, str(data.get("off_value") or ""))
+                    ot = str(data.get("off_type") or "")
+                    if ot in TYPES or is_byte_array_type(ot):
+                        self._sw_off_type = ot
+            else:
+                self.e_code.insert("1.0", trim_project_code(code_src, kind))
+                self.e_value.insert(0, data.get("value") or "")
             self._options = [{"value": str(o.get("value") or ""),
                               "label": str(o.get("label") or "")}
                              for o in (data.get("options") or [])
                              if isinstance(o, dict) and o.get("value")]
         else:
             self.kind.set(KINDS[0])
-            self.e_off.insert(0, "0000")
 
         if self._options:
             self.var_data.set(True)
@@ -3266,35 +4574,168 @@ class EditDialog(object):
         self.win.protocol("WM_DELETE_WINDOW", self._cancel)
         self.win.update_idletasks()
 
+    def _make_code_text(self, parent, width=40, height=4):
+        """代码输入框 + 行数超过当前高度时才显示的竖向滚动条。"""
+        wrap = ttk.Frame(parent)
+        wrap.columnconfigure(0, weight=1)
+        wrap.columnconfigure(1, minsize=10)
+        txt = tk.Text(wrap, height=height, width=width, font=UI_FONT,
+                      wrap="none", borderwidth=0, relief="flat", undo=True,
+                      highlightthickness=1, highlightbackground=EDGE_LINE,
+                      highlightcolor=BRAND_LIGHT, padx=4, pady=3)
+        sb = thin_sb(wrap, "vertical", txt.yview, width=8)
+        sb.configure(height=1)          # 否则 Canvas 默认高度会把输入框撑高
+        txt.grid(row=0, column=0, sticky="nsew")
+        sb.grid(row=0, column=1, sticky="ns", padx=(2, 0))
+        sb.grid_remove()
+
+        def sync_visibility():
+            try:
+                lines = int(txt.index("end-1c").split(".")[0])
+                need = lines > int(txt.cget("height"))
+            except (tk.TclError, ValueError):
+                need = False
+            try:
+                if need:
+                    sb.grid()
+                else:
+                    sb.grid_remove()
+            except tk.TclError:
+                pass
+
+        def on_scroll(first, last):
+            sb.set(first, last)
+            sync_visibility()
+
+        def on_modified(event=None):
+            try:
+                if not txt.edit_modified():
+                    return
+                txt.edit_modified(False)
+            except tk.TclError:
+                return
+            sync_visibility()
+
+        txt.configure(yscrollcommand=on_scroll)
+        txt.bind("<<Modified>>", on_modified, add="+")
+        txt._nx_sync_scroll = sync_visibility
+        return wrap, txt, sb
+
+    def _make_value_field(self, parent, label="数值"):
+        """数值输入框：带前缀文字，外框宽度和上方代码框对齐。"""
+        box = tk.Frame(parent, bg="#ffffff", highlightthickness=1,
+                       highlightbackground=EDGE_LINE, highlightcolor=BRAND_LIGHT,
+                       bd=0, takefocus=0)
+        lbl = tk.Label(box, text=label, font=UI_FONT, bg="#ffffff",
+                       fg="#6b7684")
+        lbl.pack(side="left", padx=(5, 0))
+        ent = tk.Entry(box, font=UI_FONT, relief="flat", bd=0,
+                       highlightthickness=0, bg="#ffffff", fg="#2b3440",
+                       insertbackground="#2b3440")
+        ent.pack(side="left", fill="x", expand=True, padx=(5, 4), pady=2)
+        ent.bind("<FocusIn>", lambda e, f=box:
+                 f.configure(highlightbackground=BRAND_LIGHT))
+        ent.bind("<FocusOut>", lambda e, f=box:
+                 f.configure(highlightbackground=EDGE_LINE))
+        return box, ent, lbl
+
     def _sync_kind(self):
         kind = self.kind.get()
-        if kind == "开关功能":
-            self.l_value.config(text="开值")
-            self.l_value.grid()
-            self.e_value.grid()
-            self.l_off.grid()
-            self.e_off.grid()
+        prev = getattr(self, "_last_kind", None)
+        old_rect = self._current_rect()
+        is_sw = kind in (SWITCH_KIND, ASM_KIND)
+        prev_sw = prev in (SWITCH_KIND, ASM_KIND)
+        is_sc = kind == SWITCH_CHEAT_KIND
+        if is_sw and not prev_sw:
+            # 单框切到开关类：把已填的内容带到「开」框
+            if not self.sw_on_code.get("1.0", "end-1c").strip():
+                old = self.e_code.get("1.0", "end-1c")
+                if old.strip():
+                    self.sw_on_code.insert("1.0", old)
+            if (kind == SWITCH_KIND and not self.sw_on_value.get().strip()
+                    and self.e_value.get().strip()):
+                self.sw_on_value.insert(0, self.e_value.get().strip())
+        elif prev_sw and not is_sw:
+            if not self.e_code.get("1.0", "end-1c").strip():
+                old = self.sw_on_code.get("1.0", "end-1c")
+                if old.strip():
+                    self.e_code.insert("1.0", old)
+            if (not is_sc and not self.e_value.get().strip()
+                    and self.sw_on_value.get().strip()):
+                self.e_value.insert(0, self.sw_on_value.get().strip())
+        self._last_kind = kind
+        self._body.configure(padding=((16, 10, 16, 10)
+                                      if (is_sw or is_sc)
+                                      else (16, 14, 16, 12)))
+        self.l_code.config(text=("金手指代码" if is_sc else "代码 / 地址"))
+        if is_sc:
+            self.e_code.configure(height=8)
+        else:
+            self.e_code.configure(height=4)
+        try:
+            self.e_code._nx_sync_scroll()
+        except (AttributeError, tk.TclError):
+            pass
+        self.msg.configure(wraplength=(600 if (is_sw or is_sc) else 340))
+        if kind == ASM_KIND or is_sc:
+            self.type_box.pack_forget()
+        elif not self.type_box.winfo_manager():
+            self.type_box.pack(side="left")
+        if is_sw:
+            self.l_code.grid_remove()
+            self.e_code_wrap.grid_remove()
+            self.mrow.grid_remove()
+            self.sw_frame.grid(row=2, column=0, columnspan=2, sticky="we",
+                               pady=(4, 0))
+            if kind == ASM_KIND:
+                self.sw_off_row.grid_remove()
+                self.sw_on_row.grid_remove()
+            else:
+                self.sw_off_row.grid(row=1, column=0, sticky="we",
+                                     pady=(3, 0))
+                self.sw_on_row.grid(row=1, column=0, sticky="we",
+                                    pady=(3, 0))
+        elif is_sc:
+            self.sw_frame.grid_remove()
+            self.l_code.grid()
+            self.e_code_wrap.grid()
+            self.e_value_box.grid_remove()
             self.mrow.grid_remove()
         elif kind == "数值修改/锁定":
-            self.l_value.config(text="修改值")
-            self.l_value.grid()
-            self.e_value.grid()
-            self.l_off.grid_remove()
-            self.e_off.grid_remove()
+            self.sw_frame.grid_remove()
+            self.l_code.grid()
+            self.e_code_wrap.grid()
+            self.e_value_box.grid(row=1, column=0, sticky="we", pady=(3, 0))
             self.mrow.grid()
             self.drow.pack(side="right")
             if not self.mleft.winfo_manager():
                 self.mleft.pack(side="left", before=self.drow)
         else:
             # 数值读取：纯读取；映射勾选/按钮放右侧
-            self.l_value.grid_remove()
-            self.e_value.grid_remove()
-            self.l_off.grid_remove()
-            self.e_off.grid_remove()
+            self.sw_frame.grid_remove()
+            self.l_code.grid()
+            self.e_code_wrap.grid()
+            self.e_value_box.grid_remove()
             self.mrow.grid()
             self.mleft.pack_forget()
             self.drow.pack(side="right")
         self._sync_data()
+        if old_rect is not None:
+            self.win.after_idle(lambda r=old_rect: self._recenter_window(r))
+
+    def _recenter_window(self, old_rect):
+        """类别切换后窗口尺寸变了：保持中心不变，向左右两边展开/收缩。"""
+        x0, y0, ow, oh = old_rect
+        try:
+            if not self.win.winfo_exists():
+                return
+            self.win.update_idletasks()
+            nw, nh = self.win.winfo_reqwidth(), self.win.winfo_reqheight()
+            nx = x0 + (ow - nw) // 2
+            ny = y0 + (oh - nh) // 2
+            self.win.geometry("%dx%d+%d+%d" % (nw, nh, nx, ny))
+        except tk.TclError:
+            pass
 
     def _type_changed(self):
         # 选浮点默认十进制显示；整数默认 HEX。字节数组固定按 HEX 显示。
@@ -3333,16 +4774,20 @@ class EditDialog(object):
         typ = self.e_type.get()
         if not typ or typ == BYTE_ARRAY:
             return
-        fields = [self.e_value]
         if (self.kind.get() or "") == "开关功能":
-            fields.append(self.e_off)
-        for w in fields:
+            off_typ = self._sw_off_type or typ
+            pairs = [(self.sw_on_value, typ), (self.sw_off_value, off_typ)]
+        else:
+            pairs = [(self.e_value, typ)]
+        for w, t in pairs:
+            if not t or t == BYTE_ARRAY:
+                continue
             text = w.get().strip()
             if not text:
                 continue
             try:
-                raw = parse_typed(text, typ, old)
-                shown = format_typed(typ, raw, new)
+                raw = parse_typed(text, t, old)
+                shown = format_typed(t, raw, new)
             except ValueError:
                 continue
             w.delete(0, "end")
@@ -3353,7 +4798,7 @@ class EditDialog(object):
         if kind == "数值修改/锁定":
             self.cb_data.state(["!disabled"])
             has = bool(self.var_data.get())
-        elif kind == "开关功能":
+        elif kind in (SWITCH_KIND, ASM_KIND, SWITCH_CHEAT_KIND):
             has = False
         else:
             self.cb_data.state(["!disabled"])
@@ -3383,16 +4828,13 @@ class EditDialog(object):
                 self._hex_saved = None
                 self._type_saved = None
         self._sync_type_controls()
-        if kind == "数值修改/锁定":
-            if has:
-                self.e_value.delete(0, "end")
-                self.e_value.state(["disabled"])
-                self.l_value.config(foreground="#9aa3ad")
-            else:
-                self.e_value.state(["!disabled"])
-                self.l_value.config(foreground="#2b3440")
+        if kind == "数值修改/锁定" and has:
+            self.e_value.configure(state="normal")
+            self.e_value.delete(0, "end")
+            self.e_value.configure(state="disabled")
+            self.l_value.config(foreground="#9aa3ad")
         else:
-            self.e_value.state(["!disabled"])
+            self.e_value.configure(state="normal")
             self.l_value.config(foreground="#2b3440")
         self.btn_data.state(["!disabled"] if has else ["disabled"])
         self.btn_data.config(text="映射数据列…")
@@ -3433,25 +4875,100 @@ class EditDialog(object):
         self.var_data.set(True)
         self._sync_data()
 
+    def _current_rect(self):
+        """当前窗口位置与客户区尺寸（已显示时）；未显示返回 None。"""
+        try:
+            if self.win.winfo_exists() and self.win.winfo_ismapped():
+                g = self.win.geometry()
+                mm = re.match(r"^\d+x\d+([+-]-?\d+)([+-]-?\d+)", g)
+                if mm:
+                    return (int(mm.group(1)), int(mm.group(2)),
+                            self.win.winfo_width(),
+                            self.win.winfo_height())
+        except tk.TclError:
+            pass
+        return None
+
     def _msg(self, text, bad=False):
         text = str(text or "")
+        old_rect = self._current_rect()
         self.msg.config(text=text, foreground="#cf222e" if bad else "#6b7684")
         if text:
             self.msg.grid()
         else:
             self.msg.grid_remove()
+        if old_rect is not None:
+            self.win.after_idle(lambda r=old_rect: self._recenter_window(r))
 
-    def _preview_soon(self):
+    def _preview_soon(self, which=None):
         if getattr(self, "_prev_job", None):
             try:
                 self.win.after_cancel(self._prev_job)
             except tk.TclError:
                 pass
-        self._prev_job = self.win.after(300, self._preview)
+        self._prev_job = self.win.after(300, lambda: self._preview(which))
 
-    def _preview(self):
-        """自动解读代码：填类型/开值，并在下面写一行结果。"""
+    @staticmethod
+    def _set_entry_text(entry, text):
+        entry.delete(0, "end")
+        entry.insert(0, text)
+
+    def _code_value_text(self, value, size):
+        """代码里带的数值 → 数值框文字（跟随 HEX 勾选）。"""
+        return hexs(value, size) if self.var_hex.get() else str(value)
+
+    def _preview_switch_side(self, enable):
+        """预览开关类的一侧：自动设置类型和数值（ASM 只校验多地址代码），返回错误文本。"""
+        kind = self.kind.get() or SWITCH_KIND
+        w = self.sw_on_code if enable else self.sw_off_code
+        text = trim_project_code(w.get("1.0", "end-1c"), kind)
+        if not text:
+            if not enable:
+                self._sw_off_type = ""
+            return ""
+        if kind == ASM_KIND:
+            _writes, err = parse_asm_code(text)
+            if err:
+                return ("× " + err) if enable else ("× 关：" + err)
+            return ""
+        _expr, size, value, _is_code, err = parse_switch_code(text)
+        if err:
+            return ("× " + err) if enable else ("× 关：" + err)
+        if enable:
+            if size:
+                cur = self.e_type.get()
+                if not (is_float_type(cur) and size_of(cur) == size) \
+                        and not is_byte_array_type(cur):
+                    self.e_type.set(TYPE_NAME_OF[size])
+                    self._sync_type_controls()
+            if value is not None and size:
+                self._set_entry_text(self.sw_on_value,
+                                     self._code_value_text(value, size))
+        else:
+            if size:
+                self._sw_off_type = TYPE_NAME_OF[size]
+            if value is not None and size:
+                shown = (hexs(value, size) if self.var_hex.get()
+                         else str(value))
+                self._set_entry_text(self.sw_off_value, shown)
+        return ""
+
+    def _preview(self, which=None):
+        """自动解读代码：填类型/值；开关类左右两侧各自解析。"""
         self._prev_job = None
+        if (self.kind.get() or "") in (SWITCH_KIND, ASM_KIND):
+            sides = ([True] if which == "on" else
+                     [False] if which == "off" else [True, False])
+            errs = []
+            for enable in sides:
+                e = self._preview_switch_side(enable)
+                if e:
+                    errs.append(e)
+            if errs:
+                self._msg(errs[0], True)
+            else:
+                self._msg("")
+            return
         raw = self.e_code.get("1.0", "end-1c")
         text = trim_project_code(raw, self.kind.get())
         if text != raw:
@@ -3459,6 +4976,14 @@ class EditDialog(object):
             self.e_code.insert("1.0", text)
             self.e_code.mark_set("insert", "end-1c")
             self.e_code.see("end")
+        if self.kind.get() == SWITCH_CHEAT_KIND:
+            try:
+                SwitchCheatProgram(text)
+            except ValueError as e:
+                self._msg("× " + str(e), True)
+                return
+            self._msg("")
+            return
         expr, size, value, _is_code, err = parse_project_code(text)
         if err:
             self._msg("× " + err, True)
@@ -3469,11 +4994,10 @@ class EditDialog(object):
                 self.e_type.set(TYPE_NAME_OF[size])
                 cur = self.e_type.get()
             if (value is not None
-                    and self.kind.get() in ("开关功能", "数值修改/锁定")
+                    and self.kind.get() == "数值修改/锁定"
                     and not self.e_value.get().strip()
                     and not is_float_type(cur)
-                    and not (self.kind.get() == "数值修改/锁定"
-                             and self.var_data.get())):
+                    and not self.var_data.get()):
                 use_hex = (self.var_hex.get()
                            or self.kind.get() == "数值修改/锁定")
                 self.e_value.delete(0, "end")
@@ -3481,8 +5005,42 @@ class EditDialog(object):
                                     else str(value))
         self._msg("")
 
+    def _pick_type(self, size):
+        """根据类型下拉框、字节数组长度和代码宽度确定实际类型；错误时返回 None。"""
+        cur_sel = self.e_type.get() or "4 字节"
+        if cur_sel == BYTE_ARRAY:
+            try:
+                ba_n = int(self.e_len.get().strip())
+            except ValueError:
+                self._msg("× 字节数组长度要填数字", True)
+                self.e_len.focus_set()
+                return None
+            if not 1 <= ba_n <= 65535:
+                self._msg("× 字节数组长度要在 1 ~ 65535 之间", True)
+                self.e_len.focus_set()
+                return None
+            cur_typ = "%s(%d)" % (BYTE_ARRAY, ba_n)
+        else:
+            cur_typ = cur_sel
+        if is_byte_array_type(cur_typ):
+            return cur_typ
+        if size:
+            if is_float_type(cur_typ) and size_of(cur_typ) == size:
+                return cur_typ
+            return TYPE_NAME_OF[size]
+        return cur_typ
+
     def _ok(self):
         kind = self.kind.get() or KINDS[0]
+        if kind == SWITCH_CHEAT_KIND:
+            self._ok_switch_cheat()
+            return
+        if kind == ASM_KIND:
+            self._ok_asm()
+            return
+        if kind == SWITCH_KIND:
+            self._ok_switch()
+            return
         data_on = ((kind in ("数值读取", "数值修改/锁定"))
                    and bool(self.var_data.get()))
         ref = self._data_ref if data_on else ""
@@ -3491,34 +5049,13 @@ class EditDialog(object):
                                                      len(self.app.cheats) + 1))
         code_text = trim_project_code(
             self.e_code.get("1.0", "end-1c"), kind)
-        expr, size, code_val, _is_code, err = parse_project_code(code_text)
+        expr, size, _code_val, _is_code, err = parse_project_code(code_text)
         if err:
             self._msg("× " + err, True)
             return
-        cur_sel = self.e_type.get() or "4 字节"
-        if cur_sel == BYTE_ARRAY:
-            try:
-                ba_n = int(self.e_len.get().strip())
-            except ValueError:
-                self._msg("× 字节数组长度要填数字", True)
-                self.e_len.focus_set()
-                return
-            if not 1 <= ba_n <= 65535:
-                self._msg("× 字节数组长度要在 1 ~ 65535 之间", True)
-                self.e_len.focus_set()
-                return
-            cur_typ = "%s(%d)" % (BYTE_ARRAY, ba_n)
-        else:
-            cur_typ = cur_sel
-        if is_byte_array_type(cur_typ):
-            typ = cur_typ
-        elif size:
-            if is_float_type(cur_typ) and size_of(cur_typ) == size:
-                typ = cur_typ
-            else:
-                typ = TYPE_NAME_OF[size]
-        else:
-            typ = cur_typ
+        typ = self._pick_type(size)
+        if typ is None:
+            return
         sz = size_of(typ)
         if data_on and self._options:
             got_size, derr = data_options_size(self._options)
@@ -3535,92 +5072,208 @@ class EditDialog(object):
                     typ = TYPE_NAME_OF[got_size]
                 self.e_type.set(typ)
             sz = got_size
-        vtext = ""
-        if kind == "开关功能":
-            vtext = self.e_value.get().strip()
-            if (size and not vtext and code_val is not None
-                    and not is_float_type(typ)):
-                vtext = hexs(code_val, size) if hexmode else str(code_val)
-            if not vtext:
-                self._msg("× 数值不能空", True)
-                self.e_value.focus_set()
+        vtext, opts, sel = "", [], 0
+        need = bool(self.var_data.get())
+        if need:
+            if not self._options:
+                self._msg("× 还没设置映射数据：点「映射数据列…」填写", True)
                 return
-            try:
-                raw = parse_typed(vtext, typ, hexmode)
-            except ValueError as e:
-                self._msg("× " + str(e), True)
-                self.e_value.focus_set()
+            opts, err = parse_data_columns(
+                [(o.get("value", ""), o.get("label", ""))
+                 for o in self._options], sz, hexmode)
+            if err:
+                self._msg("× " + err, True)
                 return
-            vtext = format_typed(typ, raw, hexmode)
-        off_text, opts, sel = "", [], 0
-        if kind == "开关功能":
-            off_text = self.e_off.get().strip() or "0"
-            try:
-                raw = parse_typed(off_text, typ, hexmode)
-            except ValueError as e:
-                self._msg("× 关值：%s" % e, True)
-                self.e_off.focus_set()
-                return
-            off_text = format_typed(typ, raw, hexmode)
-        elif kind in ("数值读取", "数值修改/锁定"):
-            need = bool(self.var_data.get())
-            if need:
-                if not self._options:
-                    self._msg("× 还没设置映射数据：点「映射数据列…」填写", True)
-                    return
-                opts, err = parse_data_columns(
-                    [(o.get("value", ""), o.get("label", ""))
-                     for o in self._options], sz, hexmode)
-                if err:
-                    self._msg("× " + err, True)
-                    return
-            if kind == "数值修改/锁定":
-                if data_on:
-                    # 有映射数据时不看「修改值」，按原来的目标值匹配选项
-                    sel = 0
-                    cur = None
-                    if self._value_in:
-                        try:
-                            cur = parse_typed(self._value_in, typ, True)
-                        except ValueError:
-                            cur = None
-                    if cur is not None:
-                        for k, o in enumerate(opts):
-                            try:
-                                if parse_typed(o["value"], typ, True) == cur:
-                                    sel = k
-                                    break
-                            except ValueError:
-                                continue
-                    else:
-                        sel = (self._sel_in
-                               if 0 <= self._sel_in < len(opts) else 0)
-                    vtext = opts[sel]["value"]
-                else:
-                    vtext = self.e_value.get().strip()
-                    if not vtext:
-                        self._msg("× 修改值不能空", True)
-                        self.e_value.focus_set()
-                        return
-                    input_hex = hexmode
+        if kind == "数值修改/锁定":
+            if data_on:
+                # 有映射数据时不看「修改值」，按原来的目标值匹配选项
+                sel = 0
+                cur = None
+                if self._value_in:
                     try:
-                        raw = parse_typed(vtext, typ, input_hex)
-                        vtext = format_typed(typ, raw, input_hex)
-                    except ValueError as e:
-                        self._msg("× 修改值：%s" % e, True)
-                        self.e_value.focus_set()
-                        return
-                    sel = 0
+                        cur = parse_typed(self._value_in, typ, True)
+                    except ValueError:
+                        cur = None
+                if cur is not None:
+                    for k, o in enumerate(opts):
+                        try:
+                            if parse_typed(o["value"], typ, True) == cur:
+                                sel = k
+                                break
+                        except ValueError:
+                            continue
+                else:
+                    sel = (self._sel_in
+                           if 0 <= self._sel_in < len(opts) else 0)
+                vtext = opts[sel]["value"]
+            else:
+                vtext = self.e_value.get().strip()
+                if not vtext:
+                    self._msg("× 修改值不能空", True)
+                    self.e_value.focus_set()
+                    return
+                input_hex = hexmode
+                try:
+                    raw = parse_typed(vtext, typ, input_hex)
+                    vtext = format_typed(typ, raw, input_hex)
+                except ValueError as e:
+                    self._msg("× 修改值：%s" % e, True)
+                    self.e_value.focus_set()
+                    return
+                sel = 0
         self.result = {
             "name": name, "kind": kind, "expr": expr, "type": typ,
             "hex": hexmode,
             "show_text": bool(self.var_text.get()) and bool(opts),
             "data_ref": ref,
             "value": vtext, "code": code_text,
-            "on_value": vtext if kind == "开关功能" else "",
-            "off_value": off_text, "options": opts, "sel": sel,
+            "on_value": "", "off_value": "",
+            "off_code": "", "off_expr": "", "off_type": "",
+            "options": opts, "sel": sel,
             "mode": (self.var_mode.get()
                      if kind == "数值修改/锁定" else ""),
+        }
+        self.win.destroy()
+
+    def _ok_switch(self):
+        """开关功能：左关右开，各自解析代码 / 地址；关侧空 = 没有关闭侧。"""
+        name = self.e_name.get().strip() or ("%s %d" % (
+            "开关功能", len(self.app.cheats) + 1))
+        hexmode = bool(self.var_hex.get())
+        on_code = trim_project_code(
+            self.sw_on_code.get("1.0", "end-1c"), "开关功能")
+        on_expr, on_size, on_code_val, _is, err = parse_switch_code(on_code)
+        if err:
+            self._msg("× " + err, True)
+            return
+        on_type = self._pick_type(on_size)
+        if on_type is None:
+            return
+        on_text = self.sw_on_value.get().strip()
+        if not on_text and on_size and on_code_val is not None:
+            on_text = (hexs(on_code_val, on_size) if hexmode
+                       else str(on_code_val))
+        if not on_text:
+            self._msg("× 开值不能空", True)
+            self.sw_on_value.focus_set()
+            return
+        try:
+            raw = parse_typed(on_text, on_type, hexmode)
+        except ValueError as e:
+            self._msg("× 开值：" + str(e), True)
+            self.sw_on_value.focus_set()
+            return
+        on_text = format_typed(on_type, raw, hexmode)
+
+        off_code = trim_project_code(
+            self.sw_off_code.get("1.0", "end-1c"), "开关功能")
+        off_expr, off_code_size, off_code_val = "", 0, None
+        if off_code:
+            off_expr, off_code_size, off_code_val, _ois, oerr = parse_switch_code(off_code)
+            if oerr:
+                self._msg("× 关：" + oerr, True)
+                return
+        off_text = self.sw_off_value.get().strip()
+        if (not off_text and off_code and off_code_size
+                and off_code_val is not None):
+            off_text = (hexs(off_code_val, off_code_size) if hexmode
+                        else str(off_code_val))
+        off_type = ""
+        if not off_code and not off_text:
+            # 关闭没有填写任何内容：没有关闭侧，不分配关闭按钮
+            off_code, off_expr, off_text = "", "", ""
+        else:
+            if not off_text:
+                self._msg("× 关值不能空", True)
+                self.sw_off_value.focus_set()
+                return
+            if off_code_size:
+                off_type = TYPE_NAME_OF[off_code_size]
+            elif (self._sw_off_type in TYPES
+                  or is_byte_array_type(self._sw_off_type)):
+                off_type = self._sw_off_type
+            else:
+                off_type = on_type
+            try:
+                raw_off = parse_typed(off_text, off_type, hexmode)
+            except ValueError as e:
+                self._msg("× 关值：" + str(e), True)
+                self.sw_off_value.focus_set()
+                return
+            off_text = format_typed(off_type, raw_off, hexmode)
+            if not off_expr:
+                off_expr = on_expr
+        self.result = {
+            "name": name, "kind": "开关功能", "expr": on_expr,
+            "type": on_type, "hex": hexmode,
+            "show_text": False, "data_ref": "",
+            "value": on_text, "code": on_code,
+            "on_value": on_text, "off_value": off_text,
+            "off_code": off_code, "off_expr": off_expr,
+            "off_type": off_type,
+            "options": [], "sel": 0, "mode": "",
+        }
+        self.win.destroy()
+
+    def _ok_asm(self):
+        """多代码开关（ASM）：左关（选填）/右开（必填），每行一个地址 + 值。"""
+        name = self.e_name.get().strip() or ("%s %d" % (
+            ASM_KIND, len(self.app.cheats) + 1))
+        on_code = trim_project_code(
+            self.sw_on_code.get("1.0", "end-1c"), ASM_KIND)
+        on_writes, err = parse_asm_code(on_code)
+        if err:
+            self._msg("× " + err, True)
+            self.sw_on_code.focus_set()
+            return
+        off_code = trim_project_code(
+            self.sw_off_code.get("1.0", "end-1c"), ASM_KIND)
+        off_writes = []
+        if off_code:
+            off_writes, oerr = parse_asm_code(off_code)
+            if oerr:
+                self._msg("× 关：" + oerr, True)
+                self.sw_off_code.focus_set()
+                return
+        else:
+            off_code = ""
+        self.result = {
+            "name": name, "kind": ASM_KIND,
+            "expr": on_writes[0]["expr"],
+            "type": on_writes[0]["type"] if on_writes else "4 字节",
+            "hex": True, "show_text": False, "data_ref": "",
+            "value": "", "code": on_code,
+            "on_value": "", "off_value": "",
+            "off_code": off_code, "off_expr": "", "off_type": "",
+            "on_writes": on_writes, "off_writes": off_writes,
+            "options": [], "sel": 0, "mode": "",
+            "addr_ok": None, "addr_err": "",
+        }
+        self.win.destroy()
+
+    def _ok_switch_cheat(self):
+        """Switch 金手指：直接保存整段金手指代码，不需要地址 / 数值。"""
+        code = trim_project_code(
+            self.e_code.get("1.0", "end-1c"), SWITCH_CHEAT_KIND)
+        try:
+            prog = SwitchCheatProgram(code)
+        except ValueError as e:
+            self._msg("× " + str(e), True)
+            self.e_code.focus_set()
+            return
+        name = (self.e_name.get().strip() or prog.title
+                or ("%s %d" % (SWITCH_CHEAT_KIND,
+                               len(self.app.cheats) + 1)))
+        self.result = {
+            "name": name, "kind": SWITCH_CHEAT_KIND, "expr": "",
+            "type": "4 字节", "hex": True,
+            "show_text": False, "data_ref": "",
+            "value": "", "code": code,
+            "on_value": "", "off_value": "",
+            "off_code": "", "off_expr": "", "off_type": "",
+            "on_writes": [], "off_writes": [],
+            "options": [], "sel": 0, "mode": "", "on": False,
+            "addr_ok": None, "addr_err": "",
         }
         self.win.destroy()
 
@@ -3843,14 +5496,11 @@ class App(object):
         self._connecting = False
         self._busy = False
         self._last_lock = 0.0
-        self._last_log = 0.0
         self._last_read = 0.0
         self._loop_job = None
+        self._switch_cheat_lock = threading.Lock()
         self._job_gen = 0
         self.q = queue.Queue()
-        self._log_prev = {}
-        self._log_err = ""
-        self._log_lines = 0
         self.cheats = []
         self.datasets = {}
         self.game_tid = 0
@@ -3862,6 +5512,7 @@ class App(object):
         self._header_rows = []
         self._header_boxes = {}
         self._name_overlays = {}
+        self._asm_addr_overlays = {}
         self._colored_rows = []
         self._combo_pool = []
         self._btn_pool = []
@@ -4004,15 +5655,13 @@ class App(object):
         self.b_nx = ttk.Button(bar, text="Noxes连接",
                                command=lambda: self.connect("noexes"))
         self.b_nx.pack(side="left", padx=(6, 3))
-        Tip(self.b_nx, "实机 · TCP 7331（JNoExs 要关掉，它只能占一条连接）")
         self.b_bot = ttk.Button(bar, text="sys-bot连接",
                                 command=lambda: self.connect("botbase"))
         self.b_bot.pack(side="left", padx=3)
-        Tip(self.b_bot, "实机 · TCP 6000（sys-botbase 文本协议）")
         self.b_emu = ttk.Button(bar, text="模拟器连接",
                                 command=lambda: self.connect("emu"))
         self.b_emu.pack(side="left", padx=(10, 3))
-        Tip(self.b_emu, "模拟器 GDB Stub · 127.0.0.1:6543（eden / yuzu 系）")
+        Tip(self.b_emu, "模拟器开启GDB端口6543")
         self.b_disc = ttk.Button(bar, text="断开", command=self.disconnect,
                                  state="disabled")
         self.b_disc.pack(side="left", padx=(8, 0))
@@ -4036,10 +5685,8 @@ class App(object):
         self.pages.pack_propagate(False)
         self.nb = TabHost()
         self.t_table = ttk.Frame(self.pages, padding=8)
-        self.t_log = ttk.Frame(self.pages, padding=8)
         self.t_about = ttk.Frame(self.pages, padding=8)
         self._build_table()
-        self._build_log()
         self._build_about()
         self._build_tabs()
         self.render_table()
@@ -4055,8 +5702,7 @@ class App(object):
 
     def _build_tabs(self):
         self._tab_pairs = []
-        for fr, text in ((self.t_table, "功能表"), (self.t_log, "读取日志"),
-                         (self.t_about, "关于")):
+        for fr, text in ((self.t_table, "功能表"), (self.t_about, "关于")):
             self.nb.add(fr)
             outer = tk.Frame(self.tabbar, bg="#c7ccd1")
             outer.pack(side="left", fill="y", padx=(0, 2))
@@ -4090,7 +5736,7 @@ class App(object):
         ttk.Button(row, text="添加项目", width=9,
                    command=self.new_row).pack(side="left")
         Tip(row.winfo_children()[-1],
-            "弹窗添加一个项目（数值读取 / 数值修改/锁定 / 开关功能）")
+            "弹窗添加一个项目（数值读取 / 数值修改/锁定 / 开关功能 / 多代码开关（ASM））")
         ttk.Button(row, text="上移", width=6,
                    command=lambda: self.move_row(-1)).pack(side="left", padx=(4, 0))
         ttk.Button(row, text="下移", width=6,
@@ -4285,6 +5931,7 @@ class App(object):
                     (str(i), i, bool(c.get("open", True)), is_link(c)))
                 continue
             kind = norm_kind(c.get("kind"))
+            kind_label = KIND_DISPLAY.get(kind, kind)
             v = self._value_cell_text(c)
             action = ""
             if kind == "数值读取":
@@ -4297,14 +5944,19 @@ class App(object):
                 mode = c.get("mode") if c.get("mode") in MODES else "修改"
                 action = ("解锁" if c.get("on") else "锁定"
                           ) if mode == "锁定" else "修改"
+            elif kind == SWITCH_CHEAT_KIND:
+                now = "-"
+                state = "开" if c.get("on") else "关"
+                action = "关" if c.get("on") else "开"
             else:
-                now = self._fmt_raw(c, c.get("now"))
-                state = (c.get("state") or
-                         ("锁定中" if c.get("on") else "-"))
-                action = "关闭" if c.get("on") else "开启"
+                now = self._fmt_switch_now(c)
+                state = c.get("state") or ""
+                if state in ("", "-"):
+                    state = "关闭"
+                action = switch_button_text(c)
             self.tree.insert("", "end", iid=str(i),
-                             values=(self._row_name(i), kind,
-                                     fmt_addr(c.get("addr")),
+                             values=(self._row_name(i), kind_label,
+                                     self._addr_cell_text(c),
                                      self._type_display(c), v, now, state,
                                      action))
             if norm_color(c.get("color")):
@@ -4318,7 +5970,8 @@ class App(object):
             if is_header(c):
                 continue
             kind = norm_kind(c.get("kind"))
-            if kind in ("数值修改/锁定", "开关功能"):
+            if kind in ("数值修改/锁定", SWITCH_KIND, ASM_KIND,
+                        SWITCH_CHEAT_KIND):
                 self._cell_rows.append(
                     (str(i), i, bool(kind == "数值修改/锁定"
                                      and c.get("options"))))
@@ -4342,6 +5995,12 @@ class App(object):
             except tk.TclError:
                 pass
         self._name_overlays = {}
+        for cv in list(self._asm_addr_overlays.values()):
+            try:
+                cv.destroy()
+            except tk.TclError:
+                pass
+        self._asm_addr_overlays = {}
 
     def _release_cell_widget(self, w):
         try:
@@ -4421,18 +6080,37 @@ class App(object):
                 text = mapped
         cb.set("" if text == "-" else text)
 
-    def _fill_button(self, b, i):
-        c = self.cheats[i]
-        if norm_kind(c.get("kind")) == "开关功能":
-            b.configure(text="关闭" if c.get("on") else "开启",
-                        foreground="#000000")
-            return
+    def _action_text(self, c):
+        """操作列单个按钮的文字。"""
+        kind = norm_kind(c.get("kind"))
+        if kind == SWITCH_CHEAT_KIND:
+            return "关" if c.get("on") else "开"
+        if is_switch_kind(kind):
+            return switch_button_text(c)
         mode = c.get("mode") if c.get("mode") in MODES else "修改"
         if mode == "锁定":
-            b.configure(text="解锁" if c.get("on") else "锁定",
-                        foreground="#000000")
-        else:
-            b.configure(text="修改", foreground="#000000")
+            return "解锁" if c.get("on") else "锁定"
+        return "修改"
+
+    def _place_action_button(self, key, i, text, x, y, w, h, used):
+        b = self._cell_widgets.get(key)
+        if not isinstance(b, tk.Button):
+            if b is not None:
+                del self._cell_widgets[key]
+                self._release_cell_widget(b)
+            b = self._acquire_button()
+            self._cell_widgets[key] = b
+        b._nx_i = i
+        b.configure(text=text, foreground="#000000")
+        b.place(x=x, y=y, width=w, height=h)
+        b.lift()
+        used.add(id(b))
+        return b
+
+    def _release_action_key(self, key):
+        w = self._cell_widgets.pop(key, None)
+        if w is not None:
+            self._release_cell_widget(w)
 
     def _sync_cell_widgets(self):
         """把值列下拉框 / 操作列按钮摆到对应格子上（滚动、改列宽都会重摆）。"""
@@ -4478,25 +6156,17 @@ class App(object):
                 del self._cell_widgets[key]
                 self._release_cell_widget(w)
             key = (iid, "action")
-            w = self._cell_widgets.get(key)
             box = self.tree.bbox(iid, "action")
+            c = self.cheats[i]
             if box:
-                if not isinstance(w, ttk.Button):
-                    if w is not None:
-                        del self._cell_widgets[key]
-                        self._release_cell_widget(w)
-                    w = self._acquire_button()
-                    self._cell_widgets[key] = w
-                w._nx_i = i
-                self._fill_button(w, i)
+                y = box[1] + 1
+                h = max(18, box[3] - 2)
                 bw = min(max(26, box[2] - 6), max(26, CELL_BTN_W + 2))
-                w.place(x=box[0] + (box[2] - bw) // 2, y=box[1] + 1,
-                        width=bw, height=max(18, box[3] - 2))
-                w.lift()
-                used.add(id(w))
-            elif w is not None:
-                del self._cell_widgets[key]
-                self._release_cell_widget(w)
+                self._place_action_button(
+                    key, i, self._action_text(c),
+                    box[0] + (box[2] - bw) // 2, y, bw, h, used)
+            else:
+                self._release_action_key(key)
         for k, w in list(self._cell_widgets.items()):
             if id(w) not in used:
                 del self._cell_widgets[k]
@@ -4506,6 +6176,7 @@ class App(object):
     def _sync_overlays(self):
         self._sync_header_boxes()
         self._sync_name_overlays()
+        self._sync_asm_addr_overlays()
 
     def _sync_header_boxes(self):
         """表头用 Canvas 覆盖整行：方框 + 完整文字，可以超出描述列。"""
@@ -4598,6 +6269,78 @@ class App(object):
             tx = level * self._indent_px + 2
         cv.create_text(tx, h // 2, text=name, anchor="w",
                        fill=fg, font=self._header_font)
+
+    def _sync_asm_addr_overlays(self):
+        """ASM 开关地址列显示「失败」时用红色文字覆盖层（只染这一格）。"""
+        rows = []
+        for i, c in enumerate(self.cheats):
+            if is_header(c) or is_link(c):
+                continue
+            if is_asm_kind(c.get("kind")) and c.get("addr_ok") is False:
+                rows.append((str(i), i))
+        try:
+            sel = set(self.tree.selection())
+        except tk.TclError:
+            return
+        seen = set()
+        for iid, i in rows:
+            try:
+                if not self.tree.exists(iid):
+                    continue
+            except tk.TclError:
+                return
+            box = self.tree.bbox(iid, "addr")
+            if not box:
+                cv = self._asm_addr_overlays.get(iid)
+                if cv is not None:
+                    try:
+                        cv.place_forget()
+                    except tk.TclError:
+                        pass
+                continue
+            seen.add(iid)
+            selected = iid in sel
+            cv = self._asm_addr_overlays.get(iid)
+            if cv is None or not cv.winfo_exists():
+                cv = tk.Canvas(self.tree, height=1, highlightthickness=0,
+                               bd=0, takefocus=False, cursor="arrow")
+                cv.bind("<ButtonPress-1>", lambda e, idx=i:
+                        self._asm_addr_select(idx))
+                cv.bind("<Double-1>", lambda e, idx=i:
+                        self._asm_addr_double(idx))
+                cv.bind("<Button-3>", lambda e, idx=i:
+                        self._popup_row_menu(idx, e.x_root, e.y_root))
+                cv.bind("<MouseWheel>", self._cell_wheel)
+                self._asm_addr_overlays[iid] = cv
+            h = max(20, box[3] - 1)
+            state = (selected, box[2], h)
+            if getattr(cv, "_nx_state", None) != state:
+                cv._nx_state = state
+                cv.configure(bg=(BRAND if selected else "#FFFFFF"))
+                cv.delete("all")
+                cv.create_text(max(1, box[2] // 2), h // 2, text="失败",
+                               fill=("#FFFFFF" if selected else "#CF222E"),
+                               font=UI_FONT, anchor="center")
+            cv.place(x=box[0], y=box[1], width=box[2], height=h)
+        for iid, cv in list(self._asm_addr_overlays.items()):
+            if iid in seen:
+                continue
+            try:
+                cv.destroy()
+            except tk.TclError:
+                pass
+            del self._asm_addr_overlays[iid]
+
+    def _asm_addr_select(self, i):
+        if 0 <= i < len(self.cheats):
+            self._overlay_select(i)
+
+    def _asm_addr_double(self, i):
+        if not 0 <= i < len(self.cheats):
+            return "break"
+        self._overlay_select(i)
+        self.edit_row(i)
+        return "break"
 
     def _sync_name_overlays(self):
         """只给「描述」格染色：彩色行用 Canvas 画名字，其他列文字不变。"""
@@ -4811,14 +6554,27 @@ class App(object):
             return
         c = self.cheats[i]
         kind = norm_kind(c.get("kind"))
-        if kind == "开关功能":
+        if kind == SWITCH_CHEAT_KIND:
             self._sel = i
             try:
                 self.tree.selection_set(str(i))
                 self.tree.see(str(i))
             except tk.TclError:
                 pass
-            self.toggle_row(i)
+            if c.get("on"):
+                self._unlock_switch_cheat(i)
+            else:
+                self._lock_switch_cheat(i)
+            return
+        if is_switch_kind(kind):
+            self._sel = i
+            try:
+                self.tree.selection_set(str(i))
+                self.tree.see(str(i))
+            except tk.TclError:
+                pass
+            # 单个按钮切换：有关闭侧时，启用后按钮变「关闭」，再点发送关闭并变回「启用」
+            self.send_switch(i, enable=not (switch_has_off(c) and c.get("sw_on")))
             return
         if kind != "数值修改/锁定":
             return
@@ -5149,8 +6905,9 @@ class App(object):
         if not key:
             self._clear_selection()
             return "break"
-        if key == "action" and kind in ("数值修改/锁定", "开关功能"):
-            self._action_click(i)
+        if key == "action":
+            if kind == "数值修改/锁定":
+                self._action_click(i)
             return
         if key == "value" and kind == "数值修改/锁定" and c.get("options"):
             self._sel = i
@@ -5201,7 +6958,7 @@ class App(object):
             elif kind == "数值读取":
                 self.status.config(text="数值读取项目的当前值是只读的")
             else:
-                self.status.config(text="开关功能的开/关值在项目编辑里设置")
+                self.status.config(text="开关功能的开/关代码和数值在项目编辑里设置")
             return
         self.edit_row(i)
 
@@ -5386,7 +7143,6 @@ class App(object):
         self.status.config(text="修改值已设为 %s（点「操作」列的「%s」）"
                                 % (shown,
                                    "锁定" if mode == "锁定" else "修改"))
-        self.log("%s → 修改值设为 %s" % (c["name"], shown), "ok")
         if c.get("on"):
             self.write_once(i)
 
@@ -5440,8 +7196,6 @@ class App(object):
             self._cell(i, "addr", fmt_addr(addr))
             self._cell(i, "now", shown)
             self._cell(i, "state", "已修改")
-            self.log("%s → 0x%X 手动写入 %s"
-                     % (c["name"], addr, shown), "ok")
             self.status.config(text="0x%X = %s" % (addr, shown))
 
         self.run(job, done, None,
@@ -5616,19 +7370,48 @@ class App(object):
             self.status.config(text="表头描述已改为「%s」" % name)
             return
         if c.get("on"):
-            self.status.config(text="这一条正在锁值，先点「解锁」再改")
+            if is_switch_cheat_kind(c.get("kind")):
+                self.status.config(text="这一条正在锁定，先点「关」再改")
+            else:
+                self.status.config(text="这一条正在锁值，先点「解锁」再改")
             return
         got = EditDialog(self, c).show()
         if not got:
             return
         old_expr, old_type = c["expr"], c["type"]
+        old_kind = norm_kind(c.get("kind"))
+        old_code = c.get("code") or ""
+        old_off = (c.get("off_expr"), c.get("off_type"),
+                   c.get("off_value"), c.get("off_code"))
         c.update(got)
         c["wb"] = b""
         c.pop("pending", None)
-        if got["expr"] != old_expr or got["type"] != old_type:   # 换了指针/宽度：旧地址作废
+        c.pop("_sw_saved", None)
+        new_kind = norm_kind(c.get("kind"))
+        new_off = (c.get("off_expr"), c.get("off_type"),
+                   c.get("off_value"), c.get("off_code"))
+        new_code = c.get("code") or ""
+        if (got["expr"] != old_expr or got["type"] != old_type
+                or old_code != new_code):   # 换了代码/指针/宽度：旧地址作废
             c["addr"] = 0
             c["now"] = b""
-            c["state"] = ""
+            c["state"] = "关闭" if is_switch_kind(new_kind) else ""
+            c.pop("now_type", None)
+            if is_switch_kind(new_kind) or is_switch_kind(old_kind):
+                c["sw_on"] = False
+        elif old_kind != new_kind:
+            c["now"] = b""
+            c["state"] = "关闭" if is_switch_kind(new_kind) else ""
+            c.pop("now_type", None)
+            c["sw_on"] = False
+        elif is_switch_kind(new_kind) and old_off != new_off:
+            c["now"] = b""
+            c["state"] = "关闭"
+            c.pop("now_type", None)
+            c["sw_on"] = False
+        if new_kind == ASM_KIND:
+            c["addr_ok"] = None
+            c["addr_err"] = ""
         self._sel = i
         self.render_table(keep=True)
         self._save_conf()
@@ -5679,6 +7462,7 @@ class App(object):
         if not got:
             return
         got["on"] = False
+        got["sw_on"] = False
         self.cheats.append(got)
         self._sel = len(self.cheats) - 1
         self.render_table(keep=True)
@@ -5810,6 +7594,23 @@ class App(object):
             trace.append("  = 0x%X（%s）" % (addr, text))
         return addr
 
+    def _asm_check_addrs(self, c):
+        """校验 ASM 开关的全部地址能否解析，返回 (ok, err)。"""
+        writes = list(asm_side_writes(c, True))
+        if switch_has_off(c):
+            writes.extend(asm_side_writes(c, False))
+        if not writes:
+            return False, "没有可读取的地址"
+        for w in writes:
+            expr = str((w or {}).get("expr") or "").strip()
+            if not expr:
+                return False, "代码里没有地址"
+            try:
+                self.eval_pointer(expr)
+            except Exception as e:          # noqa: BLE001
+                return False, short_err(e)
+        return True, ""
+
     def _row_value_text(self, c):
         if (c.get("kind") or "") == "开关功能":
             return c.get("on_value") or c.get("value") or "1"
@@ -5849,6 +7650,30 @@ class App(object):
                 return text
         return self._fmt_num(c, raw)
 
+    def _fmt_switch_now(self, c):
+        """开关功能「当前值」列：显示最后一次单向发送的数值（ASM 不适用）。"""
+        if is_asm_kind(c.get("kind")):
+            return "-"
+        raw = c.get("now")
+        if not raw:
+            return "-"
+        typ = c.get("now_type")
+        if not (typ in TYPES or is_byte_array_type(typ)):
+            typ = switch_side_type(c, True)
+        return format_typed(typ, raw, self._row_hex(c))
+
+    def _fmt_side_text(self, c, enable, text):
+        """开关功能某一侧的数值文本 → 按该侧类型 / 项目进制显示。"""
+        text = str(text or "").strip()
+        if not text:
+            return "-"
+        typ = switch_side_type(c, enable)
+        try:
+            raw = parse_typed(text, typ, self._row_hex(c))
+        except ValueError:
+            return text
+        return format_typed(typ, raw, self._row_hex(c))
+
     def _target_hexmode(self, c):
         """修改值解析/显示进制：映射和字节数组固定 HEX，其余跟 HEX 勾选。"""
         if c.get("options") or is_byte_array_type(c.get("type")):
@@ -5875,17 +7700,40 @@ class App(object):
                 continue
         return ""
 
+    def _addr_cell_text(self, c):
+        """地址列：普通类别显示地址；ASM 开关显示地址解析 成功 / 失败。"""
+        if is_asm_kind(c.get("kind")):
+            ok = c.get("addr_ok")
+            if ok is True:
+                return "读取成功"
+            if ok is False:
+                return "失败"
+            return "-"
+        if is_switch_cheat_kind(c.get("kind")):
+            return "-"
+        return fmt_addr(c.get("addr"))
+
     def _type_display(self, c):
+        if is_asm_kind(c.get("kind")) or is_switch_cheat_kind(c.get("kind")):
+            return "-"
         typ = str(c.get("type") or "")
         return BYTE_ARRAY if is_byte_array_type(typ) else typ
 
     def _value_cell_text(self, c):
         """「值」列要显示的文字（表格 / 局部刷新共用）。"""
         kind = norm_kind(c.get("kind"))
+        if kind == ASM_KIND:
+            on_n = len(asm_side_writes(c, True))
+            if not switch_has_off(c):
+                return "%d 个地址" % on_n
+            return "%d / %d 个地址" % (on_n, len(asm_side_writes(c, False)))
         if kind == "开关功能":
-            return "%s / %s" % (
-                self._fmt_text(c, c.get("on_value") or c.get("value")),
-                self._fmt_text(c, c.get("off_value")))
+            on_txt = self._fmt_side_text(
+                c, True, c.get("on_value") or c.get("value"))
+            if not switch_has_off(c):
+                return on_txt
+            off_txt = self._fmt_side_text(c, False, c.get("off_value"))
+            return "%s / %s" % (on_txt, off_txt)
         if kind == "数值修改/锁定":
             v = self._fmt_target(c)
             if c.get("show_text"):
@@ -5909,16 +7757,17 @@ class App(object):
             return text
         return format_typed(c["type"], raw, self._row_hex(c))
 
-    def _fmt_text(self, c, text):
-        """项目里存的数值文本 → 按项目进制显示（开关的开/关值用）。"""
+    def _fmt_text(self, c, text, typ=None):
+        """项目里存的数值文本 → 按项目进制显示（可按指定类型）。"""
         text = str(text or "").strip()
         if not text:
             return "-"
+        use_typ = typ or c.get("type") or "4 字节"
         try:
-            raw = parse_typed(text, c["type"], self._row_hex(c))
+            raw = parse_typed(text, use_typ, self._row_hex(c))
         except ValueError:
             return text
-        return format_typed(c["type"], raw, self._row_hex(c))
+        return format_typed(use_typ, raw, self._row_hex(c))
 
     def _row_packed(self, c):
         if (c.get("kind") or "") == "数值修改/锁定":
@@ -5955,10 +7804,18 @@ class App(object):
         if not self._need_link():
             self.render_table(keep=True)
             return
-        if (c.get("kind") or "") == "数值读取":
+        kind = norm_kind(c.get("kind"))
+        if kind == "数值读取":
             self.status.config(text="数值读取项目不写内存，用「读取一次」刷新当前值")
             return
-        if (c.get("kind") or "") == "数值修改/锁定":
+        if is_switch_cheat_kind(kind):
+            self.status.config(text="Switch 金手指请点「操作」列的「开」/「关」")
+            return
+        if is_switch_kind(kind):
+            self.status.config(text="%s是单个按钮切换：点「启用」/「关闭」"
+                                    % ("ASM 开关" if kind == ASM_KIND else "开关功能"))
+            return
+        if kind == "数值修改/锁定":
             if (c.get("mode") or "修改") == "修改":
                 self.status.config(
                     text="这个项目是「修改」方式，请点「操作」列的「修改」")
@@ -5967,6 +7824,244 @@ class App(object):
             self._disable_rows([i])
         else:
             self._enable_rows([i])
+
+    def send_switch(self, i, enable=True):
+        """开关类：单向发送一次开（启用）或关（关闭），不锁定、不回读。"""
+        if not 0 <= i < len(self.cheats):
+            return
+        c = self.cheats[i]
+        if is_header(c) or is_link(c):
+            return
+        kind = norm_kind(c.get("kind"))
+        if not is_switch_kind(kind):
+            return
+        if not self._need_link():
+            return
+        if kind == ASM_KIND:
+            self._send_asm(i, enable)
+            return
+        if enable:
+            expr = switch_side_expr(c, True)
+            typ = switch_side_type(c, True)
+            text = str(c.get("on_value") or c.get("value") or "").strip()
+            word = "启用"
+        else:
+            if not switch_has_off(c):
+                self.status.config(text="这一条没有填写关闭值，只有启用")
+                return
+            expr = switch_side_expr(c, False)
+            typ = switch_side_type(c, False)
+            text = str(c.get("off_value") or "").strip()
+            word = "关闭"
+        if not str(expr or "").strip():
+            self.status.config(text="× 没有可用的代码 / 地址")
+            return
+        if not text:
+            self.status.config(text="× 没有可发送的数值")
+            return
+        try:
+            data = parse_typed(text, typ, self._row_hex(c))
+        except ValueError as e:
+            self.status.config(text="× " + str(e))
+            return
+        n = self.n
+        self.status.config(text="正在%s %s…" % (word, c["name"]))
+
+        def job():
+            addr = self.eval_pointer(expr)
+            n.write(addr, data)
+            return addr
+
+        def done(addr):
+            if enable:
+                c["addr"] = addr
+                self._cell(i, "addr", fmt_addr(addr))
+            c["now"] = data
+            c["now_type"] = typ
+            c["state"] = "开启" if enable else "关闭"
+            # 单个按钮切换：只有有关闭侧时，启用后按钮才变「关闭」
+            c["sw_on"] = bool(enable and switch_has_off(c))
+            self._cell(i, "now", self._fmt_switch_now(c))
+            self._cell(i, "state", c["state"])
+            self._cell(i, "action", switch_button_text(c))
+            self._sync_cell_widgets()
+            shown = format_typed(typ, data, self._row_hex(c))
+            self.status.config(text="已%s 0x%X = %s" % (word, addr, shown))
+
+        self.run(job, done, None,
+                 on_error=lambda m: self.status.config(text="× " + short_err(m)))
+
+    def _send_asm(self, i, enable):
+        """多代码开关（ASM）：一次性把所有地址的开/关值写一遍，不锁定、不回读。"""
+        c = self.cheats[i]
+        if enable:
+            writes = asm_side_writes(c, True)
+            word = "启用"
+        else:
+            if not switch_has_off(c):
+                self.status.config(text="这一条没有填写关闭代码，只有启用")
+                return
+            writes = asm_side_writes(c, False)
+            word = "关闭"
+        if not writes:
+            self.status.config(text="× 没有可发送的代码")
+            return
+        items = []
+        for w in writes:
+            w = w or {}
+            expr = str(w.get("expr") or "").strip()
+            typ = w.get("type")
+            typ = (typ if (typ in TYPES or is_byte_array_type(typ))
+                   else "4 字节")
+            text = str(w.get("value") or "").strip()
+            if not expr or not text:
+                self.status.config(text="× 代码格式不完整")
+                return
+            try:
+                data = parse_typed(text, typ, True)
+            except ValueError as e:
+                self.status.config(text="× " + str(e))
+                return
+            items.append((expr, data))
+        n = self.n
+        self.status.config(text="正在%s %s…" % (word, c["name"]))
+
+        def job():
+            out = []
+            for expr, data in items:
+                addr = self.eval_pointer(expr)
+                n.write(addr, data)
+                out.append((addr, data))
+            return out
+
+        def done(res):
+            c["state"] = "开启" if enable else "关闭"
+            c["sw_on"] = bool(enable and switch_has_off(c))
+            self._cell(i, "state", c["state"])
+            self._cell(i, "action", switch_button_text(c))
+            self._sync_cell_widgets()
+            addrs = "、".join("0x%X" % a for a, _d in res[:3])
+            if len(res) > 3:
+                addrs += " …"
+            self.status.config(text="已%s %s（%d 个地址）"
+                                    % (word, c["name"], len(res)))
+
+        self.run(job, done, None,
+                 on_error=lambda m: self.status.config(text="× " + short_err(m)))
+
+    def _switch_program(self, c):
+        code = str(c.get("code") or "")
+        prog = c.get("_sw_prog")
+        if prog is not None and c.get("_sw_prog_code") == code:
+            return prog
+        prog = SwitchCheatProgram(code)
+        c["_sw_prog"] = prog
+        c["_sw_prog_code"] = code
+        return prog
+
+    def _exec_switch_cheat(self, c, n):
+        prog = self._switch_program(c)
+        main = getattr(n, "main_addr", 0) or 0
+        if not main:
+            raise LinkError("还不知道 main 地址（先连接）")
+        heap = getattr(n, "heap_addr", 0) or 0
+        alias = getattr(n, "alias_addr", 0) or 0
+        return prog.run(n.read, n.write, main, heap, alias)
+
+    def _lock_switch_cheat(self, i):
+        """Switch 金手指「开」：立刻执行一遍并进入 300ms 锁定循环。"""
+        if not 0 <= i < len(self.cheats):
+            return
+        c = self.cheats[i]
+        if not is_switch_cheat_kind(c.get("kind")):
+            return
+        if not self._need_link():
+            return
+        try:
+            prog = self._switch_program(c)
+        except ValueError as e:
+            self.status.config(text="× " + str(e))
+            return
+        n = self.n
+        self.status.config(text="正在开启 %s…" % c["name"])
+
+        def job():
+            main = getattr(n, "main_addr", 0) or 0
+            if not main:
+                raise LinkError("还不知道 main 地址（先连接）")
+            heap = getattr(n, "heap_addr", 0) or 0
+            alias = getattr(n, "alias_addr", 0) or 0
+            saved = []
+            seen = set()
+
+            def save_write(addr, data):
+                if addr not in seen:
+                    old = n.read(addr, len(data))
+                    if old is None or len(old) < len(data):
+                        raise ValueError("写之前读不到 0x%X" % addr)
+                    saved.append((addr, bytes(old[:len(data)])))
+                    seen.add(addr)
+                n.write(addr, data)
+
+            try:
+                with self._switch_cheat_lock:
+                    prog.run(n.read, save_write, main, heap, alias)
+            except Exception:
+                for addr, raw in reversed(saved):
+                    try:
+                        n.write(addr, raw)
+                    except Exception:           # noqa: BLE001
+                        pass
+                raise
+            return prog, saved
+
+        def done(res):
+            _prog, saved = res
+            c["on"] = True
+            c["_sw_saved"] = saved
+            c["state"] = "开"
+            self._cell(i, "state", "开")
+            self._cell(i, "action", "关")
+            self._sync_cell_widgets()
+            self._last_lock = 0.0
+            self.status.config(text="已开 %s" % c["name"])
+
+        self.run(job, done, None,
+                 on_error=lambda m: self.status.config(text="× " + short_err(m)))
+
+    def _unlock_switch_cheat(self, i):
+        """Switch 金手指「关」：停止锁定并还原开启前的原值 / 原指令。"""
+        if not 0 <= i < len(self.cheats):
+            return
+        c = self.cheats[i]
+        if not is_switch_cheat_kind(c.get("kind")) or not c.get("on"):
+            return
+        c["on"] = False                    # 先停掉锁定循环
+        c["state"] = "关"
+        self._cell(i, "state", "关")
+        self._cell(i, "action", "开")
+        self._sync_cell_widgets()
+        n = self.n
+        if not n:
+            self.status.config(text="已关 %s" % c["name"])
+            return
+        self.status.config(text="正在关闭 %s…" % c["name"])
+
+        def job():
+            with self._switch_cheat_lock:
+                return restore_switch_cheat(n, c)
+
+        def done(res):
+            restored, skipped = res
+            c.pop("_sw_saved", None)
+            note = ("；还原 %d 条原值" % restored) if restored else ""
+            if skipped:
+                note += "（%d 条无法还原）" % skipped
+            self.status.config(text="已关 %s%s" % (c["name"], note))
+
+        self.run(job, done, None,
+                 on_error=lambda m: self.status.config(
+                     text="× 还原失败：" + short_err(m)))
 
     def choose_option(self, i=None):
         """数值修改/锁定项目：弹出搜索式下拉，选中就改值 / 写入。"""
@@ -6005,12 +8100,11 @@ class App(object):
         self._save_conf()
         self.status.config(text="已选择：%s（%s）"
                                 % (opts[k]["label"], opts[k]["value"]))
-        self.log("%s → 选择 %s（值 %s）"
-                 % (c["name"], opts[k]["label"], opts[k]["value"]), "ok")
         if c.get("on"):
             self.write_once()
 
     def _enable_rows(self, idxs):
+        """数值修改/锁定（方式=锁定）：持续写入目标值。"""
         n = self.n
         if not n:
             return
@@ -6020,6 +8114,8 @@ class App(object):
                 continue
             c = self.cheats[i]
             if is_header(c) or is_link(c):
+                continue
+            if norm_kind(c.get("kind")) != "数值修改/锁定":
                 continue
             try:
                 data = self._row_packed(c)
@@ -6036,54 +8132,39 @@ class App(object):
             for i, c, data in items:
                 try:
                     addr = self.eval_pointer(c["expr"])
-                    size = len(data)
-                    # 数值修改/锁定 解锁只是停止锁定，不需要读原值
-                    old = (b"" if (c.get("kind") or "") == "数值修改/锁定"
-                           else n.read(addr, size))
                     n.write(addr, data)
-                    back = (data if (c.get("kind") or "") == "数值修改/锁定"
-                            else n.read(addr, size))
-                    out.append((i, addr, old, back, data, ""))
+                    # 单向发送：只发不回读，也不保存原值
+                    out.append((i, addr, data, ""))
                 except Exception as e:          # noqa: BLE001
-                    out.append((i, 0, b"", b"", b"", short_err(e)))
+                    out.append((i, 0, b"", short_err(e)))
             return out
 
         def done(res):
             ok = 0
-            for i, addr, old, back, data, err in res:
+            for i, addr, data, err in res:
                 c = self.cheats[i]
                 if err:
                     c["state"] = "× " + err[:18]
-                    self.log("× %s 写入失败：%s" % (c["name"], err), "err")
                     continue
                 c["on"] = True
-                c["orig"] = old
-                c["orig_addr"] = addr
+                c["orig"] = b""
+                c["orig_addr"] = 0
                 c["addr"] = addr
-                c["now"] = back
+                c["now"] = data
                 c["wb"] = data
                 c["state"] = "锁定中"
                 c.pop("pending", None)
                 ok += 1
-                if (c.get("kind") or "") == "数值修改/锁定":
-                    self.log("已锁定 %s → 0x%X = %s"
-                             % (c["name"], addr,
-                                format_typed(c["type"], back, self._row_hex(c))), "ok")
-                else:
-                    self.log("已启用 %s → 0x%X = %s（原值 %s）"
-                             % (c["name"], addr,
-                                format_typed(c["type"], back, self._row_hex(c)),
-                                old.hex(" ").upper()), "ok")
             self.render_table(keep=True)
             self._last_lock = 0.0
-            self.status.config(text="已启用 %d 条（每 %d ms 锁一次；点「解锁」停止）"
+            self.status.config(text="已锁定 %d 条（每 %d ms 锁一次；点「解锁」停止）"
                                     % (ok, self._lock_ms()))
 
         self.run(job, done, None,
                  on_error=lambda m: self.status.config(text="× " + short_err(m)))
 
     def _disable_rows(self, idxs):
-        n = self.n
+        """数值修改/锁定（方式=锁定）：停止锁定，不写回任何值。"""
         items = []
         for i in idxs:
             if not 0 <= i < len(self.cheats):
@@ -6091,85 +8172,22 @@ class App(object):
             c = self.cheats[i]
             if not c.get("on"):
                 continue
-            c["on"] = False              # 先停锁，免得定时器把刚写的值又覆盖掉
-            is_switch = (c.get("kind") or "") == "开关功能"
-            offb = None
-            if is_switch:
-                try:
-                    offb = parse_typed(c.get("off_value") or "0",
-                                       c["type"], self._row_hex(c))
-                except ValueError:
-                    offb = b"\x00" * size_of(c["type"])
-            items.append((i, c, offb))
+            if norm_kind(c.get("kind")) != "数值修改/锁定":
+                continue
+            c["on"] = False          # 先停锁，免得定时器把刚写的值又覆盖掉
+            items.append((i, c))
         self.render_table(keep=True)
         if not items:
             return
-        if not n:
-            self.status.config(text="已停止（没有连接）")
-            return
-
-        def job():
-            out = []
-            for i, c, offb in items:
-                addr = c.get("orig_addr") or 0
-                if offb is not None:            # 开关：关值
-                    if not addr:
-                        out.append((i, 0, False, None))
-                        continue
-                    try:
-                        n.write(addr, offb)
-                        out.append((i, addr, True, offb))
-                    except Exception:       # noqa: BLE001
-                        out.append((i, addr, False, None))
-                    continue
-                if (c.get("kind") or "") == "数值修改/锁定":
-                    out.append((i, 0, True, None))   # 只停止锁定，不写回原值
-                    continue
-                orig = c.get("orig")
-                if not orig or not addr:
-                    out.append((i, 0, False, None))
-                    continue
-                try:
-                    n.write(addr, orig)
-                    out.append((i, addr, True, None))
-                except Exception:           # noqa: BLE001
-                    out.append((i, addr, False, None))
-            return out
-
-        def done(res):
-            ok = 0
-            for i, addr, good, wrote in res:
-                c = self.cheats[i]
-                is_switch = (c.get("kind") or "") == "开关功能"
-                if good:
-                    ok += 1
-                    c.pop("pending", None)
-                    if is_switch and wrote is not None:
-                        c["state"] = "已关闭"
-                        c["now"] = wrote
-                        self.log("已关闭 %s，0x%X ← %s"
-                                 % (c["name"], addr, wrote.hex(" ").upper()), "ok")
-                    elif (c.get("kind") or "") == "数值修改/锁定":
-                        c["state"] = "未锁定"
-                        self.log("已停止锁定 %s" % c["name"], "ok")
-                    else:
-                        c["state"] = "未锁定"
-                        c["now"] = c.get("orig") or c.get("now")
-                        self.log("已关闭 %s，0x%X 写回原值 %s"
-                                 % (c["name"], addr,
-                                    (c.get("orig") or b"").hex(" ").upper()), "ok")
-                else:
-                    c["state"] = "关闭失败" if is_switch else "还原失败"
-                    self.log("× %s %s失败" % (c["name"], "关闭" if is_switch else "还原"),
-                             "err")
-                c["orig"] = b""
-                c["orig_addr"] = 0
-            self.render_table(keep=True)
-            self.status.config(text="已停止/关闭 %d 个项目（成功 %d 个）"
-                                    % (len(res), ok))
-
-        self.run(job, done, "正在停止/关闭…",
-                 on_error=lambda m: self.status.config(text="× " + short_err(m)))
+        for i, c in items:
+            c["state"] = "未锁定"
+            c["orig"] = b""
+            c["orig_addr"] = 0
+            if c.get("wb"):
+                c["now"] = c["wb"]
+            c.pop("pending", None)
+        self.render_table(keep=True)
+        self.status.config(text="已停止锁定 %d 个项目" % len(items))
 
     def write_once(self, i=None):
         if i is None:
@@ -6212,8 +8230,6 @@ class App(object):
             c.pop("pending", None)
             self.render_table(keep=True)
             shown = format_typed(c["type"], back, self._row_hex(c))
-            self.log("%s → 0x%X 写入一次：%s"
-                     % (c["name"], addr, shown), "ok")
             self.status.config(text="已写入 0x%X = %s" % (addr, shown))
 
         self.run(job, done, None,
@@ -6249,222 +8265,38 @@ class App(object):
             c["state"] = "已读取"
             self.render_table(keep=True)
             shown = format_typed(c["type"], raw, self._row_hex(c))
-            self.log("%s → 0x%X = %s（字节 %s）"
-                     % (c["name"], addr, shown,
-                        raw.hex(" ").upper()), "val")
             self.status.config(text="0x%X = %s" % (addr, shown))
 
         self.run(job, done, None,
                  on_error=lambda m: self.status.config(text="× " + short_err(m)))
 
-    # ---------------------------------------------------------------- 日志页
-    def _build_log(self):
-        f = self.t_log
-        row = ttk.Frame(f)
-        row.pack(fill="x")
-        ttk.Label(row, text="目标指针").pack(side="left")
-        self.log_expr = ttk.Entry(row, font=UI_FONT)
-        self.log_expr.pack(side="left", fill="x", expand=True, padx=4)
-        self.log_expr.insert(0, self.conf.get("log_expr") or TEST_EXPR)
-        self.log_expr.bind("<Return>", lambda e: self.log_once())
-        ttk.Button(row, text="用选中行", width=9,
-                   command=self.log_use_selected).pack(side="left")
-        ttk.Button(row, text="记一次", width=8,
-                   command=self.log_once).pack(side="left", padx=4)
-        ttk.Button(row, text="加入数据表", width=10,
-                   command=self.log_add_to_table).pack(side="left")
-
-        row2 = ttk.Frame(f)
-        row2.pack(fill="x", pady=(6, 0))
-        self.log_auto = tk.BooleanVar(value=bool(self.conf.get("log_auto", True)))
-        ttk.Checkbutton(row2, text="定时读取", variable=self.log_auto).pack(side="left")
-        Tip(row2.winfo_children()[-1], "按下面的间隔自动读 2 字节数值并记录")
-        ttk.Label(row2, text="间隔").pack(side="left", padx=(12, 2))
-        self.log_ms = ttk.Entry(row2, width=6)
-        self.log_ms.insert(0, str(self.conf.get("log_ms") or 500))
-        self.log_ms.pack(side="left")
-        ttk.Label(row2, text="ms").pack(side="left", padx=(2, 0))
-        self.log_change_only = tk.BooleanVar(
-            value=bool(self.conf.get("log_change_only", True)))
-        ttk.Checkbutton(row2, text="只在变化时记录",
-                        variable=self.log_change_only).pack(side="left", padx=(14, 0))
-        Tip(row2.winfo_children()[-1],
-            "勾上：值没变就不写日志（状态行仍会更新）；\n不勾：每次读取都记一行")
-        self.log_scroll = tk.BooleanVar(value=True)
-        ttk.Checkbutton(row2, text="自动滚动",
-                        variable=self.log_scroll).pack(side="left", padx=(14, 0))
-        ttk.Button(row2, text="清空", width=6,
-                   command=self.log_clear).pack(side="right")
-        ttk.Button(row2, text="复制全部", width=9,
-                   command=self.log_copy).pack(side="right", padx=4)
-
-        self.log_lbl = ttk.Label(f, text="还没读取过", foreground="#6b7684")
-        self.log_lbl.pack(fill="x", pady=(6, 0))
-
-        wrap = ttk.Frame(f)
-        wrap.pack(fill="both", expand=True, pady=(6, 0))
-        self.logw = tk.Text(wrap, height=18, font=MONO, wrap="none",
-                            background="#ffffff", foreground="#2b3440",
-                            borderwidth=0, relief="flat", state="disabled",
-                            highlightthickness=1,
-                            highlightbackground=EDGE_LINE,
-                            highlightcolor=BRAND_LIGHT, padx=6, pady=4)
-        self.logw.tag_config("dim", foreground="#8a93a0")
-        self.logw.tag_config("ok", foreground="#1a7f37")
-        self.logw.tag_config("val", foreground="#12324f")
-        self.logw.tag_config("chg", foreground=BRAND)
-        self.logw.tag_config("err", foreground="#cf222e")
-        vsb = thin_sb(wrap, "vertical", self.logw.yview)
-        hsb = thin_sb(wrap, "horizontal", self.logw.xview)
-        self.logw.configure(yscrollcommand=vsb.set, xscrollcommand=hsb.set)
-        self.logw.grid(row=0, column=0, sticky="nsew")
-        vsb.grid(row=0, column=1, sticky="ns")
-        hsb.grid(row=1, column=0, sticky="we")
-        wrap.rowconfigure(0, weight=1)
-        wrap.columnconfigure(0, weight=1)
-
-        if not self.conf.get("log_expr"):
-            self.conf["log_expr"] = TEST_EXPR
-
-    def log(self, text, tag=None):
-        try:
-            self.logw.config(state="normal")
-            self.logw.insert("end", time.strftime("[%H:%M:%S] ") + text + "\n",
-                             tag or ())
-            self._log_lines += 1
-            if self._log_lines > 3000:          # 太长就砍掉最早的 1000 行
-                self.logw.delete("1.0", "1001.0")
-                self._log_lines -= 1000
-            if self.log_scroll.get():
-                self.logw.see("end")
-            self.logw.config(state="disabled")
-        except tk.TclError:
-            pass
-
-    def log_clear(self):
-        try:
-            self.logw.config(state="normal")
-            self.logw.delete("1.0", "end")
-            self.logw.config(state="disabled")
-        except tk.TclError:
-            pass
-        self._log_lines = 0
-        self._log_prev = {}
-        self._log_err = ""
-        self.log_lbl.config(text="日志已清空")
-
-    def log_copy(self):
-        try:
-            text = self.logw.get("1.0", "end").strip()
-        except tk.TclError:
-            return
-        if not text:
-            return
-        self.root.clipboard_clear()
-        self.root.clipboard_append(text)
-        self.status.config(text="已复制 %d 行日志" % len(text.splitlines()))
-
-    def log_use_selected(self):
-        i = self._sel_index()
-        if i is None:
-            self.status.config(text="先在功能表里选一行")
-            return
-        c = self.cheats[i]
-        self.log_expr.delete(0, "end")
-        self.log_expr.insert(0, c["expr"])
-        self.status.config(text="日志目标已设为 " + c["expr"])
-
-    def log_add_to_table(self):
-        """弹窗把日志目标地址加进数据表（可填映射数据、勾选显示描述部分）。"""
-        expr = self.log_expr.get().strip()
-        if not expr:
-            self.status.config(text="日志目标是空的")
-            return
-        preset = {
-            "name": "数值读取 %d" % (len(self.cheats) + 1),
-            "kind": "数值读取", "expr": expr, "type": "2 字节",
-            "hex": True, "show_text": False,
-            "value": "", "code": expr, "on_value": "", "off_value": "",
-            "options": [], "sel": 0, "on": False,
-        }
-        got = EditDialog(self, prefill=preset).show()
-        if not got:
-            return
-        got["on"] = False
-        self.cheats.append(got)
-        self._sel = len(self.cheats) - 1
-        self.render_table(keep=True)
-        self.nb.select(self.t_table)
-        self.status.config(text="已加入数据表：%s" % got["name"])
-        self.log("加入数据表：%s → %s" % (got["name"], got["expr"]), "ok")
-        self.refresh_addresses()
-
-    def log_once(self):
-        if not self._need_link():
-            return
-        text = self.log_expr.get().strip()
-        if not text:
-            self.status.config(text="日志目标是空的")
-            return
-        n = self.n
-
-        def job():
-            try:
-                addr = self.eval_pointer(text)
-                raw = n.read(addr, 2)
-                return addr, raw, ""
-            except Exception as e:          # noqa: BLE001
-                return 0, None, short_err(e)
-
-        def done(r):
-            addr, raw, err = r
-            self._log_result(text, addr, raw, err, force=True)
-            if err:
-                self.status.config(text="× " + err)
-            else:
-                self.status.config(text="已记录：%s = %s"
-                                        % (text, hexs(int.from_bytes(raw, "little"), 2)))
-
-        self.run(job, done, "正在读取…", on_error=None)
-
-    def _log_result(self, expr, addr, raw, err, force=False):
-        """固定的「指针 → 2 字节数值」日志格式（变化方向 + 差值）。
-
-        force=True：手动读的时候即使没变化也记一行。
-        """
-        if err:
-            if err != self._log_err:
-                self._log_err = err
-                self.log("× %s 读取失败：%s" % (expr, err), "err")
-            self.log_lbl.config(text="读取失败：%s" % err)
-            return
-        self._log_err = ""
-        if not raw:
-            return
-        v = int.from_bytes(raw, "little")
-        h = hexs(v, len(raw))
-        prev = self._log_prev.get(expr)
-        self._log_prev[expr] = v
-        same = prev == v
-        self.log_lbl.config(
-            text="%s  上次读取 0x%X = %s（%s）"
-                 % (time.strftime("%H:%M:%S"), addr, h,
-                    "未变" if same else "变化"))
-        if same and self.log_change_only.get() and not force:
-            return
-        if prev is None:
-            mark, tag = "首次", "val"
-        elif same:
-            mark, tag = "未变", "val"
-        elif v > prev:
-            mark, tag = "↑ +%d" % (v - prev), "chg"
-        else:
-            mark, tag = "↓ -%d" % (prev - v), "chg"
-        self.log("%s → 0x%X = %s (%d)   %s" % (expr, addr, h, v, mark), tag)
-
     # ---------------------------------------------------------------- 关于
-    def _about_pic(self, names, want=132):
-        """读关于页的图片（优先 chetasimg），缩到 want 左右。Tk 只能整数倍缩小。"""
+    def _about_pic(self, names, size=72):
+        """读关于页的图片（优先 chetasimg）；用 Pillow 平滑缩到指定大小。"""
+        try:
+            from PIL import Image, ImageTk
+        except ImportError:
+            return self._about_pic_tk(names, size)
+        for rel in names:
+            path = resource_path(rel)
+            if not os.path.exists(path):
+                continue
+            try:
+                im = Image.open(path).convert("RGBA")
+                side = max(im.size) or 1
+                scale = size / float(side)
+                want = (max(1, int(round(im.width * scale))),
+                        max(1, int(round(im.height * scale))))
+                if want != im.size:
+                    resample = getattr(Image, "Resampling", Image).LANCZOS
+                    im = im.resize(want, resample)
+                return ImageTk.PhotoImage(im)
+            except Exception:               # noqa: BLE001
+                continue
+        return None
+
+    def _about_pic_tk(self, names, size=72):
+        """没有 Pillow 时的后备：Tk 只能整数倍 subsample。"""
         for rel in names:
             path = resource_path(rel)
             if not os.path.exists(path):
@@ -6474,7 +8306,7 @@ class App(object):
             except tk.TclError:
                 continue
             side = min(img.width(), img.height())
-            fac = max(1, int(round(side / float(want))))
+            fac = max(1, int(round(side / float(size))))
             if fac > 1:
                 img = img.subsample(fac, fac)
             return img
@@ -6485,35 +8317,34 @@ class App(object):
         bg = ttk.Style().lookup("TFrame", "background") or "#f0f0f0"
 
         head = tk.Frame(f, bg=bg)
-        head.pack(fill="x", pady=(10, 6))
+        head.pack(fill="x", pady=(18, 0))
+        tk.Label(head, text=APP_NAME, font=("Microsoft YaHei UI", 17, "bold"),
+                 bg=bg).pack()
+        tk.Label(head, text="v%s  ·  by 露易娘 Ruimusume" % APP_VER,
+                 foreground="#6b7684", font=("Microsoft YaHei UI", 10),
+                 bg=bg).pack(pady=(4, 0))
+
+        body = tk.Frame(f, bg=bg)
+        body.pack(pady=(18, 0))
         logo = self._about_pic((os.path.join("chetasimg", "app.png"),
-                                os.path.join("img", "app.png")), 132)
+                                os.path.join("img", "app.png")), 72)
         art = self._about_pic((os.path.join("chetasimg", "img.png"),
-                               os.path.join("img", "img.png")), 132)
+                               os.path.join("img", "img.png")), 72)
         if logo:
             self._about_logo = logo            # 防止被回收
-            tk.Label(head, image=logo, bg=bg, bd=0).pack(side="left", padx=(12, 0))
+            tk.Label(body, image=logo, bg=bg, bd=0).pack(side="left", padx=(0, 26))
+        info = tk.Frame(body, bg=bg)
+        info.pack(side="left")
+        for line in (
+                "Noexes（7331） / sys-botbase（6000） / 模拟器 GDB（6543）",
+                "数值读取 · 数值修改/锁定 · 开关功能 · ASM 开关 · Switch 金手指"):
+            tk.Label(info, text=line, font=("Microsoft YaHei UI", 10),
+                     foreground="#2b3440", bg=bg).pack(pady=2)
         if art:
             self._about_art = art
-            tk.Label(head, image=art, bg=bg, bd=0).pack(side="right", padx=(0, 12))
-        mid = tk.Frame(head, bg=bg)
-        mid.pack(side="left", fill="both", expand=True)
-        tk.Label(mid, text=APP_NAME, font=("Microsoft YaHei UI", 18, "bold"),
-                 bg=bg).pack(pady=(26, 2))
-        tk.Label(mid, text="v%s　by 露易娘 Ruimusume" % APP_VER,
-                 foreground="#6b7684", font=("Microsoft YaHei UI", 10),
-                 bg=bg).pack()
+            tk.Label(body, image=art, bg=bg, bd=0).pack(side="left", padx=(26, 0))
 
-        for line in (
-                "一个 Switch 金手指表小工具：同一张表、同一个指针表达式，三种连接方式。",
-                "实机：Noexes（TCP 7331）/ sys-botbase（TCP 6000）",
-                "模拟器：eden / yuzu 系 GDB Stub（127.0.0.1:6543）",
-                "数值读取自动刷新；数值修改/锁定用「操作」列的按钮写入 / 锁定；开关功能用「操作」列开启 / 关闭。",
-                "日志页可定时读取任意指针的 2 字节数值，只在变化时记录。",
-                "指针支持 main / heap + 多级 [ ]，例：[[main+041F8688]+49A0]+31CEC"):
-            tk.Label(f, text=line, font=("Microsoft YaHei UI", 10), bg=bg,
-                     wraplength=760).pack(fill="x", pady=2)
-        ttk.Separator(f).pack(fill="x", pady=(16, 10), padx=60)
+        ttk.Separator(f).pack(fill="x", pady=(20, 12), padx=110)
         row = tk.Frame(f, bg=bg)
         row.pack()
         tk.Label(row, text="开发　", font=("Microsoft YaHei UI", 10),
@@ -6523,9 +8354,6 @@ class App(object):
                       fg="#1a6fd4", bg=bg, cursor="hand2")
         lb.pack(side="left")
         lb.bind("<Button-1>", lambda e: webbrowser.open("https://github.com/Ruimusume"))
-        tk.Label(f, text="配置保存在 NxCheats.json（脚本 / exe 旁边）",
-                 foreground="#6b7684", font=("Microsoft YaHei UI", 9),
-                 bg=bg).pack(pady=(10, 0))
 
     # ---------------------------------------------------------------- 连接
     def _ui_state(self):
@@ -6552,9 +8380,8 @@ class App(object):
         self._ui_state()
         label = {"noexes": "Noexes %s:%d" % (host, NOEXES_PORT),
                  "botbase": "sys-botbase %s:%d" % (host, BOTBASE_PORT),
-                 "emu": "模拟器 GDB %s:%d" % (GDB_HOST, GDB_PORT)}[kind]
+                 "emu": "模拟器 %s:%d" % (GDB_HOST, GDB_PORT)}[kind]
         self.status.config(text="正在连接 " + label + "…")
-        self.log("正在连接 " + label + " …", "dim")
 
         if kind == "emu":
             def job():
@@ -6592,15 +8419,6 @@ class App(object):
         self._ui_state()
         self._set_info()
         self.status.config(text="已连接：" + link.name, foreground=BRAND)
-        self.log("已连接 %s" % link.name, "ok")
-        self.log("  TID  = %s" % (("%016X" % link.tid) if link.tid else "-"))
-        self.log("  MAIN = 0x%X" % (link.main_addr or 0))
-        heap = heap_base_of(link)
-        self.log("  HEAP = %s" % (("0x%X" % heap) if heap else "-"))
-        if getattr(link, "bid", ""):
-            self.log("  BID  = %s" % link.bid)
-        for line in (getattr(link, "diag", None) or []):
-            self.log("  " + str(line), "dim")      # 附加 / 映射过程，排错时有用
         self.render_table(keep=True)
         if not getattr(link, "bid", ""):
             # 三种后端都要抓 BID：实机先试只读段末尾，很快；找不到才小范围扫
@@ -6610,54 +8428,23 @@ class App(object):
         self.refresh_addresses(force=True)      # 新连接（可能换了游戏进程）全部重算
 
     def _self_check(self, link):
-        """连上后验一次：main 能不能读、表里第一条指针能不能走通。
-
-        失败不弹窗，只写日志：这样能分清是「连接 / 读内存不通」还是「指针偏移
-        不是这个游戏 / 版本」。
-        """
-        main = getattr(link, "main_addr", 0) or 0
+        """连上后验一次表里第一条指针能不能走通；失败只在状态栏提示。"""
         row = next((c for c in self.cheats
                     if not is_header(c) and not is_link(c)), None)
         expr = str(row.get("expr") or "").strip() if row else ""
-        size = size_of(row["type"]) if row else 2
-        kind = (row.get("kind") or "") if row else ""
-        n = self.n
+        if not expr:
+            return
 
         def job():
-            out = {"main": "", "addr": 0, "raw": b"", "err": ""}
-            if main:
-                try:
-                    n.read(main, 4)
-                    out["main"] = "main 0x%X 可读" % main
-                except Exception as e:          # noqa: BLE001
-                    out["main"] = "main 0x%X 读不了：%s" % (main, short_err(e))
-            if expr:
-                try:
-                    addr = self.eval_pointer(expr)
-                    out["addr"] = addr
-                    if kind != "数值修改/锁定":     # 该类别连接时也不抓值
-                        out["raw"] = n.read(addr, size)
-                except Exception as e:          # noqa: BLE001
-                    out["err"] = short_err(e)
-            return out
+            try:
+                self.eval_pointer(expr)
+                return ""
+            except Exception as e:              # noqa: BLE001
+                return short_err(e)
 
-        def done(r):
-            if r["main"]:
-                self.log("自检：" + r["main"],
-                         "ok" if "可读" in r["main"] else "err")
-            if not expr:
-                return
-            if r["err"]:
-                self.log("× 自检：%s 解析失败：%s" % (expr, r["err"]), "err")
-                self.status.config(text="指针自检失败：%s" % r["err"])
-            else:
-                if kind == "数值修改/锁定":
-                    self.log("自检：%s → 0x%X（仅解析地址，不读数值）"
-                             % (expr, r["addr"]), "ok")
-                    return
-                v = int.from_bytes(r["raw"], "little")
-                self.log("自检：%s → 0x%X = %s"
-                         % (expr, r["addr"], hexs(v, len(r["raw"]))), "ok")
+        def done(err):
+            if err:
+                self.status.config(text="指针自检失败：%s" % err)
 
         self.run(job, done, None, on_error=None)
 
@@ -6673,7 +8460,6 @@ class App(object):
             if not bid or self.n is not link:
                 return
             link.bid = bid
-            self.log("  BID  = %s" % bid, "dim")
             self._set_info()
 
         self.run(job, done, None, on_error=None)
@@ -6684,7 +8470,6 @@ class App(object):
         self._ui_state()
         self._set_info()
         self.status.config(text="× " + short_err(msg))
-        self.log("× 连接失败：" + str(msg).replace("\n", " "), "err")
         show_error(self.root, "连接失败", msg)
 
     def _set_info(self):
@@ -6715,41 +8500,52 @@ class App(object):
         self.n = None
         self._job_gen += 1              # 旧任务的回调作废
         enabled = [c for c in self.cheats if c.get("on")]
+        cheat_rows = [c for c in enabled
+                      if is_switch_cheat_kind(c.get("kind"))]
         for c in self.cheats:
             c["on"] = False
+            c["sw_on"] = False
+            if is_switch_kind(c.get("kind")):
+                c["state"] = "关闭"
+            if is_switch_cheat_kind(c.get("kind")):
+                c["state"] = "关"
+            if is_asm_kind(c.get("kind")):
+                c["addr_ok"] = None
+                c["addr_err"] = ""
         self.render_table(keep=True)
         self._ui_state()
         self._set_info()
 
         restorable = [c for c in enabled
-                      if c.get("orig_addr") and c.get("orig")]
-        if not restorable:
+                      if c.get("orig_addr") and c.get("orig")
+                      and not is_switch_cheat_kind(c.get("kind"))]
+        if not restorable and not cheat_rows:
             self._close_link(link)
             self.status.config(text="已断开")
-            self.log("已断开", "dim")
             return
 
-        self.status.config(text="正在还原 %d 条原值再断开…" % len(restorable))
+        self.status.config(text="正在还原 %d 条项目再断开…"
+                                % (len(restorable) + len(cheat_rows)))
 
         def job():
-            ok = 0
             for c in restorable:
                 addr, orig = c.get("orig_addr") or 0, c.get("orig")
                 if not addr or not orig:
                     continue
                 try:
                     link.write(addr, orig)
-                    ok += 1
                 except Exception:           # noqa: BLE001
                     pass
-            return ok
+            for c in cheat_rows:
+                try:
+                    with self._switch_cheat_lock:
+                        restore_switch_cheat(link, c)
+                except Exception:           # noqa: BLE001
+                    pass
 
-        def done(ok):
+        def done(_res):
             self._close_link(link)
-            self.log("断开前还原了 %d / %d 条原值" % (ok, len(restorable)),
-                     "ok" if ok == len(restorable) else "err")
-            self.status.config(text="已断开（还原 %d / %d 条）"
-                                    % (ok, len(restorable)))
+            self.status.config(text="已断开")
 
         self.run(job, done, None, on_error=lambda m: self._close_link(link))
 
@@ -6762,9 +8558,17 @@ class App(object):
         self._set_info()
         for c in self.cheats:
             c["on"] = False
+            c["sw_on"] = False
             c["orig"] = b""
             c["orig_addr"] = 0
-            c["state"] = "-"
+            c["state"] = ("关闭" if is_switch_kind(c.get("kind"))
+                          else ("关" if is_switch_cheat_kind(c.get("kind"))
+                                else "-"))
+            if is_asm_kind(c.get("kind")):
+                c["addr_ok"] = None
+                c["addr_err"] = ""
+            c.pop("_sw_saved", None)
+            c.pop("now_type", None)
             c.pop("pending", None)
         self.render_table(keep=True)
 
@@ -6774,10 +8578,6 @@ class App(object):
             self.conf["geometry"] = self.root.geometry()
             self.conf["col_widths"] = self._column_widths()
             self.conf["ip"] = self.ip.get().strip()
-            self.conf["log_ms"] = self.log_ms.get().strip() or "500"
-            self.conf["log_expr"] = self.log_expr.get().strip()
-            self.conf["log_auto"] = bool(self.log_auto.get())
-            self.conf["log_change_only"] = bool(self.log_change_only.get())
             self._save_conf()
         except (tk.TclError, ValueError):
             pass
@@ -6785,14 +8585,24 @@ class App(object):
         self.n = None
         if link:
             enabled = [c for c in self.cheats if c.get("on")]
+            cheat_rows = [c for c in enabled
+                          if is_switch_cheat_kind(c.get("kind"))]
 
             def job():
                 for c in enabled:
+                    if is_switch_cheat_kind(c.get("kind")):
+                        continue
                     addr, orig = c.get("orig_addr") or 0, c.get("orig")
                     if not addr or not orig:
                         continue
                     try:
                         link.write(addr, orig)
+                    except Exception:           # noqa: BLE001
+                        pass
+                for c in cheat_rows:
+                    try:
+                        with self._switch_cheat_lock:
+                            restore_switch_cheat(link, c)
                     except Exception:           # noqa: BLE001
                         pass
 
@@ -6859,13 +8669,11 @@ class App(object):
                         self.status.config(text="× " + short_err(item[2]))
                 elif kind == "loop":
                     self._loop_done(item[1])
-                elif kind == "log":
-                    self.log(item[1], item[2] if len(item) > 2 else None)
             except Exception:                   # noqa: BLE001
                 pass
         self.root.after(60, self.pump)
 
-    # ---------------------------------------------------------------- 锁值 / 日志循环
+    # ---------------------------------------------------------------- 锁值 / 自动刷新循环
     @staticmethod
     def _ms(entry, default):
         try:
@@ -6876,9 +8684,6 @@ class App(object):
     def _lock_ms(self):
         return LOCK_MS
 
-    def _log_ms(self):
-        return self._ms(self.log_ms, 500)
-
     def _read_ms(self):
         return AUTO_READ_MS
 
@@ -6888,16 +8693,14 @@ class App(object):
             if self.n is not None and not self._busy:
                 now = time.time()
                 acts = []
+                cheat_acts = []
                 if now - self._last_lock >= self._lock_ms() / 1000.0:
                     acts = [(i, c) for i, c in enumerate(self.cheats)
-                            if c.get("on")]
-                    if acts:
+                            if c.get("on") and not is_switch_cheat_kind(c.get("kind"))]
+                    cheat_acts = [(i, c) for i, c in enumerate(self.cheats)
+                                  if c.get("on") and is_switch_cheat_kind(c.get("kind"))]
+                    if acts or cheat_acts:
                         self._last_lock = now
-                expr = self.log_expr.get().strip()
-                logit = bool(self.log_auto.get() and expr and
-                             now - self._last_log >= self._log_ms() / 1000.0)
-                if logit:
-                    self._last_log = now
                 reads = []
                 addrs = []
                 if now - self._last_read >= self._read_ms() / 1000.0:
@@ -6905,18 +8708,18 @@ class App(object):
                              if (c.get("kind") or KINDS[0]) == "数值读取"
                              and not c.get("on")
                              and str(c.get("expr") or "").strip()]
-                    # 修改/锁定行也要跟地址：只重算指针，不刷新当前值
+                    # 修改/锁定、开关、ASM 行也要跟地址：只重算指针，不刷新当前值
                     addrs = [(i, c) for i, c in enumerate(self.cheats)
-                             if (c.get("kind") or "") == "数值修改/锁定"
+                             if (c.get("kind") or "") in ("数值修改/锁定",
+                                                         SWITCH_KIND, ASM_KIND)
                              and not c.get("on")
                              and str(c.get("expr") or "").strip()]
                     if reads or addrs:
                         self._last_read = now
-                if acts or logit or reads or addrs:
+                if acts or cheat_acts or reads or addrs:
                     self._busy = True
                     threading.Thread(target=self._loop_thread,
-                                     args=(acts, expr if logit else None,
-                                           reads, addrs),
+                                     args=(acts, reads, addrs, cheat_acts),
                                      daemon=True).start()
         except tk.TclError:
             pass
@@ -6926,19 +8729,18 @@ class App(object):
             except tk.TclError:
                 pass
 
-    def _loop_thread(self, acts, log_expr, reads=None, addrs=None):
-        """锁值 / 日志 / 数值刷新循环的线程入口：结果必须投回队列。"""
+    def _loop_thread(self, acts, reads=None, addrs=None, cheats=None):
+        """锁值 / 数值刷新 / Switch 金手指循环的线程入口：结果必须投回队列。"""
         try:
-            res = self._loop_work(acts, log_expr, reads, addrs)
+            res = self._loop_work(acts, reads, addrs, cheats)
         except Exception as e:                  # noqa: BLE001
-            res = {"rows": [], "reads": [], "addrs": [], "log": None,
-                   "expr": log_expr or "", "fatal": short_err(e)}
+            res = {"rows": [], "reads": [], "addrs": [], "cheats": [],
+                   "fatal": short_err(e)}
         self.q.put(("loop", res))
 
-    def _loop_work(self, acts, log_expr, reads=None, addrs=None):
+    def _loop_work(self, acts, reads=None, addrs=None, cheats=None):
         n = self.n
-        res = {"rows": [], "reads": [], "addrs": [], "log": None,
-               "expr": log_expr or ""}
+        res = {"rows": [], "reads": [], "addrs": [], "cheats": []}
         if n is None:
             return res
         for i, c in acts:
@@ -6949,18 +8751,9 @@ class App(object):
                 addr = self.eval_pointer(c["expr"])
                 n.write(addr, data)
                 # 数值修改/锁定 只单向发送，不回读
-                raw = (data if (c.get("kind") or "") == "数值修改/锁定"
-                       else n.read(addr, len(data)))
-                res["rows"].append((i, addr, raw, ""))
+                res["rows"].append((i, addr, data, ""))
             except Exception as e:              # noqa: BLE001
                 res["rows"].append((i, 0, None, short_err(e)))
-        if log_expr:
-            try:
-                addr = self.eval_pointer(log_expr)
-                raw = n.read(addr, 2)
-                res["log"] = (addr, raw, "")
-            except Exception as e:              # noqa: BLE001
-                res["log"] = (0, None, short_err(e))
         for i, c in (reads or []):
             try:
                 addr = self.eval_pointer(c["expr"])
@@ -6970,16 +8763,32 @@ class App(object):
                 res["reads"].append((i, 0, None, short_err(e)))
         for i, c in (addrs or []):
             try:
-                a = self.eval_pointer(c["expr"])
-                res["addrs"].append((i, a, ""))
+                if is_asm_kind(c.get("kind")):
+                    aok, aerr = self._asm_check_addrs(c)
+                    if aok:
+                        res["addrs"].append((i, 1, ""))
+                    else:
+                        res["addrs"].append((i, 0, aerr or "地址读取失败"))
+                else:
+                    a = self.eval_pointer(c["expr"])
+                    res["addrs"].append((i, a, ""))
             except Exception as e:              # noqa: BLE001
                 res["addrs"].append((i, 0, short_err(e)))
+        for i, c in (cheats or []):
+            try:
+                with self._switch_cheat_lock:
+                    if not c.get("on"):
+                        continue
+                    self._exec_switch_cheat(c, n)
+                res["cheats"].append((i, ""))
+            except Exception as e:              # noqa: BLE001
+                res["cheats"].append((i, short_err(e)))
         return res
 
     def _loop_done(self, res):
         self._busy = False
         if res.get("fatal"):
-            self.log("× 锁值循环出错：%s" % res["fatal"], "err")
+            self.status.config(text="× 锁值循环出错：%s" % res["fatal"])
         for i, addr, raw, err in res.get("rows", []):
             if not 0 <= i < len(self.cheats):
                 continue
@@ -6989,15 +8798,8 @@ class App(object):
             if err:
                 c["state"] = "× " + err[:18]
                 self._cell(i, "state", c["state"])
-                if self._log_err != err:
-                    self._log_err = err
-                    self.log("× %s 锁值失败：%s" % (c["name"], err), "err")
                 continue
             c["addr"] = addr
-            kind = c.get("kind") or ""
-            if kind != "数值修改/锁定":
-                c["now"] = raw
-                self._cell(i, "now", self._fmt_raw(c, raw))
             c["state"] = "锁定中"
             self._cell(i, "addr", fmt_addr(addr))
             self._cell(i, "state", "锁定中")
@@ -7006,13 +8808,9 @@ class App(object):
                 continue
             c = self.cheats[i]
             if err:
-                if c.get("_read_err") != err:
-                    c["_read_err"] = err
-                    self.log("× %s 刷新失败：%s" % (c["name"], err), "err")
                 c["state"] = "× " + err[:18]
                 self._cell(i, "state", c["state"])
                 continue
-            c.pop("_read_err", None)
             c["addr"] = addr
             c["now"] = raw or b""
             kind = c.get("kind") or ""
@@ -7029,17 +8827,42 @@ class App(object):
                             if c.get("show_text") else "") or "-")
             self._cell(i, "state", state)
         for i, addr, err in res.get("addrs", []):
-            if err or not addr or not 0 <= i < len(self.cheats):
+            if not 0 <= i < len(self.cheats):
                 continue
             c = self.cheats[i]
             if c.get("on"):          # 锁值中的行由锁值循环更新地址
                 continue
+            if is_asm_kind(c.get("kind")):
+                ok = bool(addr) and not err
+                if c.get("addr_ok") is not ok:
+                    c["addr"] = 0
+                    c["addr_ok"] = ok
+                    c["addr_err"] = "" if ok else (err or "地址读取失败")
+                    self._cell(i, "addr", "读取成功" if ok else "失败")
+                    self._sync_asm_addr_overlays()
+                elif not ok:
+                    c["addr_err"] = err or "地址读取失败"
+                continue
+            if err or not addr:
+                continue
             if c.get("addr") != addr:
                 c["addr"] = addr
                 self._cell(i, "addr", fmt_addr(addr))
-        lg = res.get("log")
-        if lg:
-            self._log_result(res.get("expr", ""), lg[0], lg[1], lg[2])
+        for i, err in res.get("cheats", []):
+            if not 0 <= i < len(self.cheats):
+                continue
+            c = self.cheats[i]
+            if not c.get("on"):
+                continue
+            if err:
+                st = "× " + err[:18]
+                if c.get("state") != st:
+                    c["state"] = st
+                    self._cell(i, "state", st)
+            else:
+                if c.get("state") != "开":
+                    c["state"] = "开"
+                    self._cell(i, "state", "开")
 
     def _cell(self, i, col, text):
         iid = str(i)
@@ -7054,13 +8877,22 @@ class App(object):
 
         force=True（连接设备 / 「刷新地址」按钮）：已有地址也重算；
         其他情况只补还没算过的行。锁值中的行由锁值循环自己更新，跳过。
+        ASM 开关只校验全部地址能否解析，地址列显示 成功 / 失败。
         """
         if not self.n:                     # 没连接就静默跳过，别把状态栏的提示顶掉
             return
         n = self.n
         rows = []
         for i, c in enumerate(self.cheats):
-            if not str(c.get("expr") or "").strip() or c.get("on"):
+            if c.get("on"):
+                continue
+            if is_asm_kind(c.get("kind")):
+                if not str(c.get("code") or "").strip():
+                    continue
+                if force or c.get("addr_ok") is None:
+                    rows.append((i, c))
+                continue
+            if not str(c.get("expr") or "").strip():
                 continue
             if force or not c.get("addr"):
                 rows.append((i, c))
@@ -7071,14 +8903,20 @@ class App(object):
         def job():
             out = []
             for i, c in rows:
+                if is_asm_kind(c.get("kind")):
+                    aok, aerr = self._asm_check_addrs(c)
+                    out.append((i, 1 if aok else 0, b"",
+                                "" if aok else (aerr or "地址读取失败")))
+                    continue
                 try:
                     a = self.eval_pointer(c["expr"])
                 except Exception as e:              # noqa: BLE001
                     out.append((i, 0, b"", short_err(e)))
                     continue
                 raw, rerr = b"", ""
-                if (c.get("kind") or "") != "数值修改/锁定":   # 该类别只算地址
-                    try:
+                if (c.get("kind") or "") not in ("数值修改/锁定",
+                                                 SWITCH_KIND, ASM_KIND):
+                    try:                            # 单向类别只算地址，不读值
                         raw = n.read(a, size_of(c["type"]))
                     except Exception as e:              # noqa: BLE001
                         rerr = short_err(e)
@@ -7091,29 +8929,44 @@ class App(object):
                 if not 0 <= i < len(self.cheats):
                     continue
                 c = self.cheats[i]
+                kind = c.get("kind") or ""
+                if is_asm_kind(kind):
+                    good = bool(a) and not err
+                    c["addr"] = 0
+                    c["addr_ok"] = good
+                    c["addr_err"] = "" if good else (err or "地址读取失败")
+                    self._cell(i, "addr", "读取成功" if good else "失败")
+                    self._sync_asm_addr_overlays()
+                    if good:
+                        ok += 1
+                    continue
                 if not a:
                     c["addr"] = 0
-                    c["now"] = b""
                     self._cell(i, "addr", "-")
-                    if not ((c.get("kind") or "") == "数值修改/锁定"
-                            and c.get("pending")):
-                        self._cell(i, "now", "-")
-                    if (c.get("kind") or "") == "数值读取":
+                    if kind not in (SWITCH_KIND, ASM_KIND):
+                        c["now"] = b""
+                        if not ((kind == "数值修改/锁定")
+                                and c.get("pending")):
+                            self._cell(i, "now", "-")
+                    if kind == "数值读取":
                         self._cell(i, "value", "-")
                     continue
                 c["addr"] = a
-                c["now"] = raw or b""
                 self._cell(i, "addr", fmt_addr(a))
-                kind = c.get("kind") or ""
                 if kind == "数值读取":
+                    c["now"] = raw or b""
                     self._cell(i, "now", self._fmt_num(c, raw))
                     self._cell(i, "value",
                                (self._map_text(c, raw)
                                 if c.get("show_text") else "") or "-")
                 elif kind == "数值修改/锁定":
+                    c["now"] = raw or b""
                     if not c.get("pending"):
                         self._cell(i, "now", self._fmt_num(c, raw))
+                elif kind == SWITCH_KIND:
+                    pass                              # 单向类别：只更新地址
                 else:
+                    c["now"] = raw or b""
                     self._cell(i, "now", self._fmt_raw(c, raw))
                 ok += 1
             self.status.config(text="解析地址：%d / %d 条成功" % (ok, len(res)))
@@ -7163,8 +9016,6 @@ class App(object):
         self.conf["last_dir"] = os.path.dirname(path)
         self._save_conf()
         self.status.config(text="已加载 %d 个项目" % len(items))
-        self.log("已从 %s 加载 %d 个项目"
-                 % (os.path.basename(path), len(items)), "ok")
         self.refresh_addresses()
 
     def manage_datasets(self):
@@ -7245,9 +9096,6 @@ class App(object):
         self.conf["last_dir"] = os.path.dirname(path)
         self._save_conf()
         self.status.config(text="已保存到 " + path)
-        self.log("已保存 %d 个项目到 %s（TID %s）"
-                 % (len(self.cheats), os.path.basename(path),
-                    ("%016X" % tid) if tid else "-"), "ok")
 
     # ---------------------------------------------------------------- 配置
     def _load_conf(self):
@@ -7279,7 +9127,8 @@ class App(object):
     def _save_conf(self):
         # 项目表不进 config：用工具栏的「保存 / 加载」管理
         self.conf.pop("cheats", None)
-        for old in ("lock_ms", "read_ms", "hex", "auto_read"):
+        for old in ("lock_ms", "read_ms", "hex", "auto_read",
+                    "log_ms", "log_expr", "log_auto", "log_change_only"):
             self.conf.pop(old, None)
         try:
             with open(CONF, "w", encoding="utf-8") as fp:
