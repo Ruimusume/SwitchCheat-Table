@@ -150,7 +150,6 @@ TYPE_NAME_OF = {1: "1 字节", 2: "2 字节", 3: "3 字节", 4: "4 字节",
 CODE_WORD = re.compile(r"^[0-9A-Fa-f]{8}$")
 
 TEST_EXPR = "[[main+041F8688]+49A0]+31CEC"     # 作者给的测试指针
-TEST_VALUE = "0003"
 
 if getattr(sys, "frozen", False):      # 打包成 exe 后：配置放在 exe 旁边
     HERE = os.path.dirname(os.path.abspath(sys.executable))
@@ -177,9 +176,6 @@ class LinkError(Exception):
     def __init__(self, msg, rc=None):
         Exception.__init__(self, msg)
         self.rc = rc
-
-
-NxError = LinkError           # Noexes 后端用这个名字，含义一致
 
 
 def hexs(value, size):
@@ -263,11 +259,6 @@ def parse_value(text, size, hexmode=True):
     if not 0 <= v < top:
         raise ValueError("值超出 %d 字节范围（0 ~ 0x%X）" % (size, top - 1))
     return v
-
-
-def pack_value(text, size, hexmode=True):
-    """锁定值文本 → 小端字节。"""
-    return parse_value(text, size, hexmode).to_bytes(size, "little")
 
 
 def parse_typed(text, typ, hexmode=True):
@@ -899,10 +890,6 @@ def msgbox(root, title, text, buttons):
     return res["v"]
 
 
-def show_info(root, title, text):
-    msgbox(root, title, text, [("确定", True)])
-
-
 def show_error(root, title, text):
     msgbox(root, title, text, [("确定", True)])
 
@@ -1366,16 +1353,13 @@ class _StatusBar(ttk.Label):
 class TabHost(object):
     """极简页签宿主（配合自绘页签条）。"""
 
-    def __init__(self, container):
-        self.container = container
+    def __init__(self):
         self.pages = []
-        self.texts = {}
         self.cur = None
         self.cb = None
 
-    def add(self, page, text=""):
+    def add(self, page):
         self.pages.append(page)
-        self.texts[str(page)] = text
         if self.cur is None:
             self.select(page)
 
@@ -1397,16 +1381,13 @@ class TabHost(object):
                 self.cb(None)
         return str(page)
 
-    def tab(self, page, opt="text"):
-        return self.texts.get(str(page), "") if opt == "text" else ""
-
 
 # ====================================================================== Noexes 协议
 
 PORT = NOEXES_PORT
 GECKO = 8192
 CMD_STATUS, CMD_POKE8, CMD_POKE16, CMD_POKE32, CMD_POKE64 = 1, 2, 3, 4, 5
-CMD_READ, CMD_WRITE, CMD_CONTINUE, CMD_PAUSE, CMD_ATTACH = 6, 7, 8, 9, 10
+CMD_READ, CMD_WRITE, CMD_CONTINUE, CMD_ATTACH = 6, 7, 8, 10
 CMD_DETACH, CMD_QUERY, CMD_QUERY_MULTI, CMD_CURRENT_PID = 11, 12, 13, 14
 CMD_ATTACHED_PID, CMD_PIDS, CMD_TITLEID, CMD_DISCONNECT = 15, 16, 17, 18
 GAP_TYPES = (0x00, 0x10)
@@ -1436,37 +1417,6 @@ def _atomic(fn):
     wrap.__name__ = fn.__name__
     wrap.__doc__ = fn.__doc__
     return wrap
-
-
-# build-id note 的固定头（namesz=4、descsz=0x14、type=3、name="GNU\\0"）
-BID_PAT = b"\x04\x00\x00\x00\x14\x00\x00\x00\x03\x00\x00\x00GNU\x00"
-
-
-def scan_build_id(read, start, end, chunk, stop=None, retry_partial=False):
-    """在 [start, end) 里找 GNU build-id note，返回 40 位十六进制；找不到返回 ""。"""
-    keep = len(BID_PAT) + 20 - 1
-    addr, tail = start, b""
-    while addr < end:
-        if stop and stop():
-            return ""
-        n = min(chunk, end - addr)
-        data, err = read(addr, n)
-        data = data or b""
-        buf = tail + data
-        i = buf.find(BID_PAT)
-        while i >= 0:
-            if i + len(BID_PAT) + 20 <= len(buf):
-                bid = buf[i + len(BID_PAT):i + len(BID_PAT) + 20]
-                if any(bid):
-                    return bid.hex().upper()
-            i = buf.find(BID_PAT, i + 1)
-        if retry_partial and err:
-            addr += len(data) if data else n
-            tail = b""
-            continue
-        tail = buf[-keep:]
-        addr += n
-    return ""
 
 
 class Region(object):
@@ -1608,14 +1558,6 @@ class Nx(object):
         return self._u32()
 
     @_atomic
-    def pause(self):
-        self._send(bytes([CMD_PAUSE]))
-        rc = self._u32()
-        if rc == 0:
-            self.running = False
-        return rc
-
-    @_atomic
     def resume(self):
         self._send(bytes([CMD_CONTINUE]))
         rc = self._u32()
@@ -1709,10 +1651,6 @@ class Nx(object):
         else:
             self._u32()
         return bytes(out), err
-
-    @_atomic
-    def build_id(self, start, end, chunk=0x100000, stop=None):
-        return scan_build_id(self.read, start, end, chunk, stop, retry_partial=True)
 
     # ---- 写
     @_atomic
@@ -2406,29 +2344,6 @@ class GdbEmu(object):
                 return bid
         return ""
 
-    def pause(self):
-        with self.lock:
-            try:
-                self.sock.sendall(b"\x03")
-                old = self.sock.gettimeout()
-                self.sock.settimeout(0.4)
-                end = time.time() + 1.5
-                while time.time() < end:
-                    try:
-                        r = self._read_packet()
-                    except (OSError, LinkError):
-                        break
-                    if r[:1] in ("T", "S", "W", "X", "N"):
-                        break
-                try:
-                    self.sock.settimeout(old)
-                except OSError:
-                    pass
-            except OSError:
-                pass
-        self.running = False
-        return 0
-
     def resume(self):
         self._continue()
         return 0
@@ -2904,7 +2819,6 @@ class ByteArrayDialog(object):
 
     def __init__(self, app, i, text=None):
         self.app = app
-        self.i = i
         self.c = app.cheats[i]
         self.result = None
         typ = self.c.get("type") or "%s(1)" % BYTE_ARRAY
@@ -3736,10 +3650,9 @@ class OptionPicker(object):
     MAX_ROWS = 12
     MAX_W = 460
 
-    def __init__(self, app, i, labels, keys, current, on_pick,
+    def __init__(self, app, labels, keys, current, on_pick,
                  x, y, cell_w=140, cell_h=22):
         self.app = app
-        self.i = i
         self.labels = list(labels)
         self.keys = [str(k).lower() for k in keys]
         self.current = current
@@ -4121,7 +4034,7 @@ class App(object):
         self.pages = ttk.Frame(self.root)
         self.pages.pack(fill="both", expand=True, padx=8, pady=(0, 4))
         self.pages.pack_propagate(False)
-        self.nb = TabHost(self.pages)
+        self.nb = TabHost()
         self.t_table = ttk.Frame(self.pages, padding=8)
         self.t_log = ttk.Frame(self.pages, padding=8)
         self.t_about = ttk.Frame(self.pages, padding=8)
@@ -4144,7 +4057,7 @@ class App(object):
         self._tab_pairs = []
         for fr, text in ((self.t_table, "功能表"), (self.t_log, "读取日志"),
                          (self.t_about, "关于")):
-            self.nb.add(fr, text)
+            self.nb.add(fr)
             outer = tk.Frame(self.tabbar, bg="#c7ccd1")
             outer.pack(side="left", fill="y", padx=(0, 2))
             lb = tk.Label(outer, text=text, font=("Microsoft YaHei UI", 9),
@@ -4629,7 +4542,7 @@ class App(object):
                 cv.bind("<Double-1>", lambda e, idx=i:
                         self._header_overlay_double(idx, e))
                 cv.bind("<Button-3>", lambda e, idx=i:
-                        self._header_overlay_popup(idx, e))
+                        self._overlay_popup(idx, e))
                 cv.bind("<MouseWheel>", self._cell_wheel)
                 cv._nx_state = None
                 self._header_boxes[iid] = cv
@@ -4735,7 +4648,7 @@ class App(object):
                 cv.bind("<Double-1>", lambda e, idx=i:
                         self._name_overlay_double(idx, e))
                 cv.bind("<Button-3>", lambda e, idx=i:
-                        self._name_overlay_popup(idx, e))
+                        self._overlay_popup(idx, e))
                 cv.bind("<MouseWheel>", self._cell_wheel)
                 cv._nx_state = None
                 self._name_overlays[iid] = cv
@@ -4761,57 +4674,55 @@ class App(object):
         cv.create_text(level * self._indent_px + 2, h // 2,
                        text=name, anchor="w", fill=fg, font=UI_FONT)
 
-    def _name_overlay_press(self, i, ev):
-        if not 0 <= i < len(self.cheats):
-            return "break"
+    def _overlay_select(self, i):
         self._sel = i
         try:
             self.tree.selection_set(str(i))
             self.tree.focus_set()
         except tk.TclError:
             pass
+
+    def _overlay_tree_event(self, i, ev):
         box = self._header_canvas_pos(i)
-        if box:
-            e2 = type("NxEv", (), {})()
-            e2.x = box[0] + ev.x
-            e2.y = box[1] + ev.y
+        if not box:
+            return None
+        e2 = type("NxEv", (), {})()
+        e2.x = box[0] + ev.x
+        e2.y = box[1] + ev.y
+        return e2
+
+    def _overlay_popup(self, i, ev):
+        if not 0 <= i < len(self.cheats):
+            return "break"
+        self._popup_row_menu(i, ev.x_root, ev.y_root)
+        return "break"
+
+    def _name_overlay_press(self, i, ev):
+        if not 0 <= i < len(self.cheats):
+            return "break"
+        self._overlay_select(i)
+        e2 = self._overlay_tree_event(i, ev)
+        if e2:
             self.tree_press(e2)
         return "break"
 
     def _name_overlay_motion(self, i, ev):
-        box = self._header_canvas_pos(i)
-        if box:
-            e2 = type("NxEv", (), {})()
-            e2.x = box[0] + ev.x
-            e2.y = box[1] + ev.y
+        e2 = self._overlay_tree_event(i, ev)
+        if e2:
             self.tree_drag_motion(e2)
         return "break"
 
     def _name_overlay_release(self, i, ev):
-        box = self._header_canvas_pos(i)
-        if box:
-            e2 = type("NxEv", (), {})()
-            e2.x = box[0] + ev.x
-            e2.y = box[1] + ev.y
+        e2 = self._overlay_tree_event(i, ev)
+        if e2:
             self.tree_drag_release(e2)
         return "break"
 
     def _name_overlay_double(self, i, ev):
         if not 0 <= i < len(self.cheats):
             return "break"
-        self._sel = i
-        try:
-            self.tree.selection_set(str(i))
-            self.tree.focus_set()
-        except tk.TclError:
-            pass
+        self._overlay_select(i)
         self.edit_name_cell(i, str(i))
-        return "break"
-
-    def _name_overlay_popup(self, i, ev):
-        if not 0 <= i < len(self.cheats):
-            return "break"
-        self._popup_row_menu(i, ev.x_root, ev.y_root)
         return "break"
 
     def _header_canvas_pos(self, i):
@@ -4826,41 +4737,27 @@ class App(object):
         if not 0 <= i < len(self.cheats):
             return "break"
         c = self.cheats[i]
-        self._sel = i
-        try:
-            self.tree.selection_set(str(i))
-            self.tree.focus_set()
-        except tk.TclError:
-            pass
+        self._overlay_select(i)
         if not is_link(c):
             bx = level_of(c) * self._indent_px + 1
             if bx - 1 <= ev.x <= bx + 16:
                 self.toggle_header(i)
                 return "break"
-        box = self._header_canvas_pos(i)
-        if box:
-            e2 = type("NxEv", (), {})()
-            e2.x = box[0] + ev.x
-            e2.y = box[1] + ev.y
+        e2 = self._overlay_tree_event(i, ev)
+        if e2:
             self.tree_press(e2)
         return "break"
 
     def _header_overlay_motion(self, i, ev):
-        box = self._header_canvas_pos(i)
-        if box:
-            e2 = type("NxEv", (), {})()
-            e2.x = box[0] + ev.x
-            e2.y = box[1] + ev.y
+        e2 = self._overlay_tree_event(i, ev)
+        if e2:
             self.tree_drag_motion(e2)
         return "break"
 
     def _header_overlay_release(self, i, ev):
         was_drag = self._dragging
-        box = self._header_canvas_pos(i)
-        if box:
-            e2 = type("NxEv", (), {})()
-            e2.x = box[0] + ev.x
-            e2.y = box[1] + ev.y
+        e2 = self._overlay_tree_event(i, ev)
+        if e2:
             self.tree_drag_release(e2)
         if not was_drag and 0 <= i < len(self.cheats):
             c = self.cheats[i]
@@ -4886,19 +4783,8 @@ class App(object):
         bx = level_of(self.cheats[i]) * self._indent_px + 1
         if bx - 1 <= ev.x <= bx + 16:
             return "break"
-        self._sel = i
-        try:
-            self.tree.selection_set(str(i))
-            self.tree.focus_set()
-        except tk.TclError:
-            pass
+        self._overlay_select(i)
         self.edit_row(i)
-        return "break"
-
-    def _header_overlay_popup(self, i, ev):
-        if not 0 <= i < len(self.cheats):
-            return "break"
-        self._popup_row_menu(i, ev.x_root, ev.y_root)
         return "break"
 
     def _cell_wheel(self, ev):
@@ -4991,7 +4877,7 @@ class App(object):
         else:
             x, y = self.root.winfo_pointerxy()
             cw, ch = 160, 24
-        self._picker = OptionPicker(self, i, labels, keys, cur,
+        self._picker = OptionPicker(self, labels, keys, cur,
                                     lambda k: self._pick_option(i, k),
                                     x, y, cw, ch)
 
@@ -6082,11 +5968,6 @@ class App(object):
         else:
             self._enable_rows([i])
 
-    def menu_toggle(self):
-        i = self._sel_index()
-        if i is not None:
-            self.toggle_row(i)
-
     def choose_option(self, i=None):
         """数值修改/锁定项目：弹出搜索式下拉，选中就改值 / 写入。"""
         if i is None:
@@ -6290,17 +6171,6 @@ class App(object):
         self.run(job, done, "正在停止/关闭…",
                  on_error=lambda m: self.status.config(text="× " + short_err(m)))
 
-    def enable_all(self):
-        if not self._need_link():
-            return
-        self._enable_rows([i for i in range(len(self.cheats))
-                           if not self.cheats[i].get("on")
-                           and not is_header(self.cheats[i])
-                           and not is_link(self.cheats[i])])
-
-    def disable_all(self):
-        self._disable_rows([i for i in range(len(self.cheats))])
-
     def write_once(self, i=None):
         if i is None:
             i = self._sel_index()
@@ -6386,29 +6256,6 @@ class App(object):
 
         self.run(job, done, None,
                  on_error=lambda m: self.status.config(text="× " + short_err(m)))
-
-    def copy_row_addr(self):
-        i = self._sel_index()
-        if i is None:
-            return
-        c = self.cheats[i]
-        if not c.get("addr"):
-            self.status.config(text="还没有地址（先读取一次）")
-            return
-        txt = "%X" % c["addr"]
-        self.root.clipboard_clear()
-        self.root.clipboard_append(txt)
-        self.status.config(text="已复制地址 " + txt)
-
-    def row_to_log(self):
-        i = self._sel_index()
-        if i is None:
-            return
-        c = self.cheats[i]
-        self.log_expr.delete(0, "end")
-        self.log_expr.insert(0, c["expr"])
-        self.nb.select(self.t_log)
-        self.status.config(text="日志目标已设为 " + c["expr"])
 
     # ---------------------------------------------------------------- 日志页
     def _build_log(self):
