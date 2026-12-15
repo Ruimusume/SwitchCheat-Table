@@ -20,6 +20,11 @@ Switch用的CT表工具，提供了像CT表那样的功能，更加贴近PC修�
 1.解压054e4f4558454000文件放入大气层文件夹里；<br>
 2.重启Switch主机；<br>
 2.填入Switch连接的IP地址 Noxes连接 即可；<br>
+### Swtich主机 sys-bot连接
+0.可破解Switch主机；<br>
+1.解压[sys-botbase.zip](https://github.com/olliz0r/sys-botbase/releases)文件放入大气层文件夹里；<br>
+2.重启Switch主机；<br>
+2.填入Switch连接的IP地址 sys-bot连接 即可；<br>
 ### 模拟器
 1.设置模拟器GDB端口为6543；<br>
 2.模拟器加载游戏ROM等待着色器加载完毕；<br>
