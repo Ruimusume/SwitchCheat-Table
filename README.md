@@ -7,3 +7,7 @@
 在 PC 上支持给实机和模拟器编辑使用金手指，交互尽量贴近 [Cheat Engine](https://github.com/cheat-engine/cheat-engine/)；
 
 <div align="center"><img src="https://github.com/Ruimusume/SwitchCheat-Table/blob/main/LOGO.png?raw=true" /></div>
+
+不仅只是开关金手指代码那么简单,比CE功能还要顺手，任意制作自己的金手指功能表吧
+
+<div align="center"><img src="https://github.com/Ruimusume/SwitchCheat-Table/blob/main/Swirch Cheats Table.png?raw=true" /></div>
