@@ -14,6 +14,19 @@ Switch用的CT表工具，提供了像CT表那样的功能，更加贴近PC修�
 **Switch Cheat Table不仅只是开关金手指代码那么简单,比CE功能还要顺手，任意制作自己的Switch金手指功能表吧~**
 <div align="center"><img src="https://github.com/Ruimusume/SwitchCheat-Table/blob/main/Swirch Cheats Table.png?raw=true" /></div>
 
+# 使用方法
+### Swtich主机 Noxes连接
+0.可破解Switch主机；<br>
+1.解压054e4f4558454000文件放入大气层文件夹里；<br>
+2.重启Switch主机；<br>
+2.填入Switch连接的IP地址 Noxes连接 即可；<br>
+### 模拟器
+1.设置模拟器GDB端口为6543；<br>
+2.模拟器加载游戏ROM等待着色器加载完毕；<br>
+3.打开工具 点 连接模拟器；<br>
+4.等待模拟器完全进入游戏 或 读档，点 刷新``重新映射结构``；<br>
+※适用全yuzu能开启GDB的分支，Eden、Lichii、Eglantine，不支持Ryujinx相关分支；<br>
+
 # py运行所需库
 UI相关<br>
 ``pip install Pillow``
