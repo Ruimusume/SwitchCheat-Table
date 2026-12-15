@@ -6,7 +6,7 @@
 在 PC 上支持给实机和模拟器编辑使用金手指，交互尽量贴近 [Cheat Engine](https://github.com/cheat-engine/cheat-engine/)；<br>
 单文件、零第三方依赖。
 
-<div align="center"><img src="https://github.com/Ruimusume/SwitchCheats-Table/blob/main/LOGO.png?raw=true" /></div>
+<div align="center"><img src="https://github.com/Ruimusume/SwitchCheats-Table/blob/main/Switch%20Cheats%20Table.png?raw=true" /></div>
 
 > [!CAUTION]
 Switch用的CT表工具，提供了像CT表那样的功能，更加贴近PC修改器的交互
