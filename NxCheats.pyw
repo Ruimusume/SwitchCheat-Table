@@ -18,7 +18,7 @@ try:
 except ImportError:
     wt = None
 
-APP_NAME = "Switch Cheat Table (Noexes / sys-botbase / Emu)"
+APP_NAME = "Switch Cheats Table (Noexes / sys-botbase / Emu)"
 APP_VER = "1.0.0"
 
 # ---------------------------------------------------------------- 连接参数
@@ -692,6 +692,27 @@ def _split_expr_space_value(line):
     return expr, cand_val
 
 
+def _strip_code_lines(text):
+    """按行去掉 # 注释和空行，返回清理后的非空行。"""
+    lines = []
+    for rawline in str(text or "").splitlines():
+        s = rawline.split("#", 1)[0].strip()
+        if s:
+            lines.append(s)
+    return lines
+
+
+def _all_code_words(lines):
+    """每一行都是 8 位十六进制金手指字时返回合并后的字列表，否则返回 None。"""
+    words = []
+    for ln in lines:
+        toks = ln.split()
+        if not all(CODE_WORD.match(t) for t in toks):
+            return None
+        words.extend(toks)
+    return words
+
+
 def parse_project_code(text):
     """解析项目的「代码 / 地址」输入。
 
@@ -701,21 +722,11 @@ def parse_project_code(text):
 
     返回 (expr, size, value, is_code, err)。size=0 表示是指针表达式。
     """
-    lines = []
-    for raw in str(text or "").splitlines():
-        s = raw.split("#", 1)[0].strip()
-        if s:
-            lines.append(s)
+    lines = _strip_code_lines(text)
     if not lines:
         return "", 0, None, False, "代码 / 地址是空的"
-    words, is_code = [], True
-    for ln in lines:
-        toks = ln.split()
-        if not all(CODE_WORD.match(t) for t in toks):
-            is_code = False
-            break
-        words.extend(toks)
-    if is_code:
+    words = _all_code_words(lines)
+    if words is not None:
         if not words:
             return "", 0, None, True, "代码是空的"
         return _parse_cheat_words(words)
@@ -744,22 +755,11 @@ def parse_switch_code(text):
 
     返回 (expr, size, value, is_code, err)。size=0 表示没带字节宽度。
     """
-    raw = str(text or "")
-    lines = []
-    for rawline in raw.splitlines():
-        s = rawline.split("#", 1)[0].strip()
-        if s:
-            lines.append(s)
+    lines = _strip_code_lines(text)
     if not lines:
         return "", 0, None, False, "代码 / 地址是空的"
-    words, is_code = [], True
-    for ln in lines:
-        toks = ln.split()
-        if not all(CODE_WORD.match(t) for t in toks):
-            is_code = False
-            break
-        words.extend(toks)
-    if is_code:
+    words = _all_code_words(lines)
+    if words is not None:
         if not words:
             return "", 0, None, True, "代码是空的"
         return _parse_cheat_words(words)
@@ -900,19 +900,12 @@ def parse_asm_code(text):
 
     返回 (writes, err)，writes = [{"expr", "type", "value"}, ...]。
     """
-    raw = str(text or "")
-    lines = []
-    for rawline in raw.splitlines():
-        s = rawline.split("#", 1)[0].strip()
-        if s:
-            lines.append(s)
+    lines = _strip_code_lines(text)
     if not lines:
         return [], "代码 / 地址是空的"
     writes = []
-    if all(all(CODE_WORD.match(t) for t in ln.split()) for ln in lines):
-        words = []
-        for ln in lines:
-            words.extend(ln.split())
+    words = _all_code_words(lines)
+    if words is not None:
         raw_writes, err = _parse_cheat_writes(words)
         if err:
             return [], err
@@ -1177,7 +1170,7 @@ class SwitchCheatProgram(object):
         self.else_end = {}   # else 下标 -> 结束下标
         self.loops = {}      # 循环开始 <-> 循环结束
         stack = []
-        for idx, (pos, step, w) in enumerate(self.ops):
+        for idx, (_pos, step, w) in enumerate(self.ops):
             t = w >> 28
             sub = (w >> 24) & 0xF
             if t in (0x1, 0x8) or (t == 0xC and sub in (0, 4)):
@@ -1260,7 +1253,7 @@ class SwitchCheatProgram(object):
             steps += 1
             if steps > step_limit:
                 raise ValueError("金手指执行步数过多，可能有死循环")
-            pos, step, w = ops[idx]
+            pos, _step, w = ops[idx]
             t = w >> 28
             sub = (w >> 24) & 0xF
             if t == 0x0:                         # 静态写入
@@ -1606,16 +1599,12 @@ def trim_project_code(text, kind="数值读取"):
     多代码开关（ASM）：保留全部行（清理注释 / 空行 / 行首尾空白）。
     """
     raw = str(text or "")
-    lines = []
-    for rawline in raw.splitlines():
-        s = rawline.split("#", 1)[0].strip()
-        if s:
-            lines.append(s)
+    lines = _strip_code_lines(text)
     if not lines:
         return raw
     if is_asm_kind(kind) or is_switch_cheat_kind(kind):
         return "\n".join(lines)
-    if not all(all(CODE_WORD.match(t) for t in ln.split()) for ln in lines):
+    if _all_code_words(lines) is None:
         # main+ / heap+ / [[...]] 这类表达式：只留第一行
         return lines[0]
     keep = []
@@ -4984,7 +4973,7 @@ class EditDialog(object):
                 return
             self._msg("")
             return
-        expr, size, value, _is_code, err = parse_project_code(text)
+        _expr, size, value, _is_code, err = parse_project_code(text)
         if err:
             self._msg("× " + err, True)
             return
@@ -5495,6 +5484,7 @@ class App(object):
         self.n = None
         self._connecting = False
         self._busy = False
+        self._refresh_on = True
         self._last_lock = 0.0
         self._last_read = 0.0
         self._loop_job = None
@@ -5755,6 +5745,9 @@ class App(object):
                    command=self.import_cheats).pack(side="left", padx=4)
         Tip(row.winfo_children()[-1],
             "加载 NCT（XML）表，会替换当前表")
+        self.b_refresh = ttk.Button(row, text="停止刷新", width=10,
+                                    command=self.toggle_global_refresh)
+        self.b_refresh.pack(side="left", padx=(4, 0))
 
         body = ttk.Frame(f)
         body.pack(fill="both", expand=True, pady=(8, 0))
@@ -5933,6 +5926,7 @@ class App(object):
             if kind == "数值读取":
                 now = self._fmt_num(c, c.get("now"))
                 state = c.get("state") or "-"
+                action = self._action_text(c)
             elif kind == "数值修改/锁定":
                 now = c.get("pending") or self._fmt_num(c, c.get("now"))
                 state = (c.get("state") or
@@ -5963,10 +5957,10 @@ class App(object):
         self._cell_rows = []
         for i in visible:
             c = self.cheats[i]
-            if is_header(c):
+            if is_header(c) or is_link(c):
                 continue
             kind = norm_kind(c.get("kind"))
-            if kind in ("数值修改/锁定", SWITCH_KIND, ASM_KIND,
+            if kind in ("数值读取", "数值修改/锁定", SWITCH_KIND, ASM_KIND,
                         SWITCH_CHEAT_KIND):
                 self._cell_rows.append(
                     (str(i), i, bool(kind == "数值修改/锁定"
@@ -6079,6 +6073,8 @@ class App(object):
     def _action_text(self, c):
         """操作列单个按钮的文字。"""
         kind = norm_kind(c.get("kind"))
+        if kind == "数值读取":
+            return "停止" if self._row_refresh_on(c) else "刷新"
         if kind == SWITCH_CHEAT_KIND:
             return "关" if c.get("on") else "开"
         if is_switch_kind(kind):
@@ -6087,6 +6083,62 @@ class App(object):
         if mode == "锁定":
             return "解锁" if c.get("on") else "锁定"
         return "修改"
+
+    def _row_refresh_on(self, c):
+        """这一行数值读取当前是否在自动刷新。"""
+        return bool(self._refresh_on and not c.get("paused"))
+
+    def _sync_refresh_button(self):
+        try:
+            self.b_refresh.configure(
+                text="停止刷新" if self._refresh_on else "开始刷新")
+        except (AttributeError, tk.TclError):
+            pass
+
+    def _refresh_action_cell(self, i, c):
+        text = self._action_text(c)
+        self._cell(i, "action", text)
+        w = self._cell_widgets.get((str(i), "action"))
+        if isinstance(w, tk.Button):
+            w.configure(text=text)
+
+    def toggle_row_refresh(self, i=None):
+        """数值读取：单行切换 停止 / 刷新。"""
+        if i is None:
+            i = self._sel_index()
+        if i is None or not 0 <= i < len(self.cheats):
+            return
+        c = self.cheats[i]
+        if norm_kind(c.get("kind")) != "数值读取":
+            return
+        name = c.get("name") or ""
+        if self._row_refresh_on(c):
+            c["paused"] = True
+            msg = "已停止刷新：%s" % name
+        else:
+            c["paused"] = False
+            if not self._refresh_on:
+                self._refresh_on = True
+                self._sync_refresh_button()
+            self._last_read = 0.0
+            msg = "开始刷新：%s" % name
+        self._refresh_action_cell(i, c)
+        self.status.config(text=msg)
+
+    def toggle_global_refresh(self):
+        """停止 / 开始全部数值读取类型的刷新。"""
+        self._refresh_on = not self._refresh_on
+        on = self._refresh_on
+        for i, c in enumerate(self.cheats):
+            if norm_kind(c.get("kind")) != "数值读取":
+                continue
+            c["paused"] = not on
+            self._refresh_action_cell(i, c)
+        self._sync_refresh_button()
+        if on:
+            self._last_read = 0.0
+        self.status.config(
+            text="全部数值读取：%s" % ("开始刷新" if on else "已停止刷新"))
 
     def _place_action_button(self, key, i, text, x, y, w, h, used):
         b = self._cell_widgets.get(key)
@@ -6550,6 +6602,15 @@ class App(object):
             return
         c = self.cheats[i]
         kind = norm_kind(c.get("kind"))
+        if kind == "数值读取":
+            self._sel = i
+            try:
+                self.tree.selection_set(str(i))
+                self.tree.see(str(i))
+            except tk.TclError:
+                pass
+            self.toggle_row_refresh(i)
+            return
         if kind == SWITCH_CHEAT_KIND:
             self._sel = i
             try:
@@ -6748,8 +6809,8 @@ class App(object):
             rows = [(k, b) for k, b in rows if b]
             if not rows:
                 return None
-            k0, b0 = rows[0]
-            k1, b1 = rows[-1]
+            _k0, b0 = rows[0]
+            _k1, b1 = rows[-1]
             if y < b0[1]:
                 boundary = 0
                 line_y = b0[1]
@@ -7000,6 +7061,34 @@ class App(object):
         ent.bind("<Escape>", cancel)
         ent.bind("<FocusOut>", commit)
 
+    def _inline_target_editor(self, i, box, cur):
+        """在单元格上放一个临时 Entry，提交后只改目标值。"""
+        x, y, w, h = box
+        var = tk.StringVar(value=cur)
+        ent = ttk.Entry(self.tree, textvariable=var)
+        ent.place(x=x, y=y, width=w, height=h)
+        ent.lift()
+        ent.focus_set()
+        ent.select_range(0, "end")
+        done = [False]
+
+        def commit(e=None):
+            if done[0]:
+                return
+            done[0] = True
+            txt = var.get().strip()
+            ent.destroy()
+            if txt:
+                self._set_target_value(i, txt)
+
+        def cancel(e=None):
+            done[0] = True
+            ent.destroy()
+
+        ent.bind("<Return>", commit)
+        ent.bind("<FocusOut>", commit)
+        ent.bind("<Escape>", cancel)
+
     def edit_now_cell(self, i, iid):
         """双击「当前值」：输入要发送的数值，只改目标值，不写内存。"""
         if not 0 <= i < len(self.cheats):
@@ -7018,37 +7107,13 @@ class App(object):
         box = self.tree.bbox(iid, "now")
         if not box:
             return
-        x, y, w, h = box
         cur = str(c.get("value") or "").strip()
         if not cur and c.get("now"):
             cur = format_typed(c["type"], c["now"],
                                self._target_hexmode(c))
         if cur == "-":
             cur = ""
-        var = tk.StringVar(value=cur)
-        ent = ttk.Entry(self.tree, textvariable=var)
-        ent.place(x=x, y=y, width=w, height=h)
-        ent.lift()
-        ent.focus_set()
-        ent.select_range(0, "end")
-        done = [False]
-
-        def commit(e=None):
-            if done[0]:
-                return
-            done[0] = True
-            txt = var.get().strip()
-            ent.destroy()
-            if txt:
-                self._set_target_value(i, txt)
-
-        def cancel(e=None):
-            done[0] = True
-            ent.destroy()
-
-        ent.bind("<Return>", commit)
-        ent.bind("<FocusOut>", commit)
-        ent.bind("<Escape>", cancel)
+        self._inline_target_editor(i, box, cur)
 
     def edit_value_cell(self, i, iid):
         """改「值」格：修改目标值，不直接写内存。"""
@@ -7063,32 +7128,7 @@ class App(object):
         box = self.tree.bbox(iid, "value")
         if not box:
             return
-        x, y, w, h = box
-        cur = str(c.get("value") or "").strip()
-        var = tk.StringVar(value=cur)
-        ent = ttk.Entry(self.tree, textvariable=var)
-        ent.place(x=x, y=y, width=w, height=h)
-        ent.lift()
-        ent.focus_set()
-        ent.select_range(0, "end")
-        done = [False]
-
-        def commit(e=None):
-            if done[0]:
-                return
-            done[0] = True
-            txt = var.get().strip()
-            ent.destroy()
-            if txt:
-                self._set_target_value(i, txt)
-
-        def cancel(e=None):
-            done[0] = True
-            ent.destroy()
-
-        ent.bind("<Return>", commit)
-        ent.bind("<FocusOut>", commit)
-        ent.bind("<Escape>", cancel)
+        self._inline_target_editor(i, box, str(c.get("value") or "").strip())
 
     def _manual_value(self, i):
         if 0 <= i < len(self.cheats):
@@ -7766,11 +7806,10 @@ class App(object):
         return format_typed(use_typ, raw, self._row_hex(c))
 
     def _row_packed(self, c):
-        if (c.get("kind") or "") == "数值修改/锁定":
-            return parse_typed(self._row_value_text(c), c["type"],
-                               self._target_hexmode(c))
-        return parse_typed(self._row_value_text(c), c["type"],
-                           self._row_hex(c))
+        hexmode = (self._target_hexmode(c)
+                   if (c.get("kind") or "") == "数值修改/锁定"
+                   else self._row_hex(c))
+        return parse_typed(self._row_value_text(c), c["type"], hexmode)
 
     def toggle_header(self, i):
         if not 0 <= i < len(self.cheats):
@@ -7936,9 +7975,6 @@ class App(object):
             self._cell(i, "state", c["state"])
             self._cell(i, "action", switch_button_text(c))
             self._sync_cell_widgets()
-            addrs = "、".join("0x%X" % a for a, _d in res[:3])
-            if len(res) > 3:
-                addrs += " …"
             self.status.config(text="已%s %s（%d 个地址）"
                                     % (word, c["name"], len(res)))
 
@@ -8484,6 +8520,27 @@ class App(object):
         self.info.config(text=" : ".join(parts))
         self.l_backend.config(text=n.name)
 
+    def _restore_enabled_rows(self, link, rows):
+        """断开 / 关窗前：还原普通锁定行和 Switch 金手指。"""
+        for c in rows:
+            if is_switch_cheat_kind(c.get("kind")):
+                continue
+            addr, orig = c.get("orig_addr") or 0, c.get("orig")
+            if not addr or not orig:
+                continue
+            try:
+                link.write(addr, orig)
+            except Exception:               # noqa: BLE001
+                pass
+        for c in rows:
+            if not is_switch_cheat_kind(c.get("kind")):
+                continue
+            try:
+                with self._switch_cheat_lock:
+                    restore_switch_cheat(link, c)
+            except Exception:               # noqa: BLE001
+                pass
+
     def disconnect(self):
         if self._connecting:
             return
@@ -8522,20 +8579,7 @@ class App(object):
                                 % (len(restorable) + len(cheat_rows)))
 
         def job():
-            for c in restorable:
-                addr, orig = c.get("orig_addr") or 0, c.get("orig")
-                if not addr or not orig:
-                    continue
-                try:
-                    link.write(addr, orig)
-                except Exception:           # noqa: BLE001
-                    pass
-            for c in cheat_rows:
-                try:
-                    with self._switch_cheat_lock:
-                        restore_switch_cheat(link, c)
-                except Exception:           # noqa: BLE001
-                    pass
+            self._restore_enabled_rows(link, enabled)
 
         def done(_res):
             self._close_link(link)
@@ -8579,26 +8623,9 @@ class App(object):
         self.n = None
         if link:
             enabled = [c for c in self.cheats if c.get("on")]
-            cheat_rows = [c for c in enabled
-                          if is_switch_cheat_kind(c.get("kind"))]
 
             def job():
-                for c in enabled:
-                    if is_switch_cheat_kind(c.get("kind")):
-                        continue
-                    addr, orig = c.get("orig_addr") or 0, c.get("orig")
-                    if not addr or not orig:
-                        continue
-                    try:
-                        link.write(addr, orig)
-                    except Exception:           # noqa: BLE001
-                        pass
-                for c in cheat_rows:
-                    try:
-                        with self._switch_cheat_lock:
-                            restore_switch_cheat(link, c)
-                    except Exception:           # noqa: BLE001
-                        pass
+                self._restore_enabled_rows(link, enabled)
 
             t = threading.Thread(target=job, daemon=True)
             t.start()
@@ -8668,13 +8695,6 @@ class App(object):
         self.root.after(60, self.pump)
 
     # ---------------------------------------------------------------- 锁值 / 自动刷新循环
-    @staticmethod
-    def _ms(entry, default):
-        try:
-            return max(50, int(entry.get()))
-        except (ValueError, tk.TclError):
-            return default
-
     def _lock_ms(self):
         return LOCK_MS
 
@@ -8696,24 +8716,21 @@ class App(object):
                     if acts or cheat_acts:
                         self._last_lock = now
                 reads = []
-                addrs = []
-                if now - self._last_read >= self._read_ms() / 1000.0:
+                if (self._refresh_on
+                        and now - self._last_read >= self._read_ms() / 1000.0):
+                    # 只有「数值读取」需要定时刷新；其他类型的地址只在连接 / 添加 /
+                    # 编辑时解析一次，避免实机每 300ms 被指针读取拖卡
                     reads = [(i, c) for i, c in enumerate(self.cheats)
                              if (c.get("kind") or KINDS[0]) == "数值读取"
                              and not c.get("on")
+                             and not c.get("paused")
                              and str(c.get("expr") or "").strip()]
-                    # 修改/锁定、开关、ASM 行也要跟地址：只重算指针，不刷新当前值
-                    addrs = [(i, c) for i, c in enumerate(self.cheats)
-                             if (c.get("kind") or "") in ("数值修改/锁定",
-                                                         SWITCH_KIND, ASM_KIND)
-                             and not c.get("on")
-                             and str(c.get("expr") or "").strip()]
-                    if reads or addrs:
+                    if reads:
                         self._last_read = now
-                if acts or cheat_acts or reads or addrs:
+                if acts or cheat_acts or reads:
                     self._busy = True
                     threading.Thread(target=self._loop_thread,
-                                     args=(acts, reads, addrs, cheat_acts),
+                                     args=(acts, reads, cheat_acts),
                                      daemon=True).start()
         except tk.TclError:
             pass
@@ -8723,18 +8740,18 @@ class App(object):
             except tk.TclError:
                 pass
 
-    def _loop_thread(self, acts, reads=None, addrs=None, cheats=None):
+    def _loop_thread(self, acts, reads=None, cheats=None):
         """锁值 / 数值刷新 / Switch 金手指循环的线程入口：结果必须投回队列。"""
         try:
-            res = self._loop_work(acts, reads, addrs, cheats)
+            res = self._loop_work(acts, reads, cheats)
         except Exception as e:                  # noqa: BLE001
-            res = {"rows": [], "reads": [], "addrs": [], "cheats": [],
+            res = {"rows": [], "reads": [], "cheats": [],
                    "fatal": short_err(e)}
         self.q.put(("loop", res))
 
-    def _loop_work(self, acts, reads=None, addrs=None, cheats=None):
+    def _loop_work(self, acts, reads=None, cheats=None):
         n = self.n
-        res = {"rows": [], "reads": [], "addrs": [], "cheats": []}
+        res = {"rows": [], "reads": [], "cheats": []}
         if n is None:
             return res
         for i, c in acts:
@@ -8755,19 +8772,6 @@ class App(object):
                 res["reads"].append((i, addr, raw, ""))
             except Exception as e:              # noqa: BLE001
                 res["reads"].append((i, 0, None, short_err(e)))
-        for i, c in (addrs or []):
-            try:
-                if is_asm_kind(c.get("kind")):
-                    aok, aerr = self._asm_check_addrs(c)
-                    if aok:
-                        res["addrs"].append((i, 1, ""))
-                    else:
-                        res["addrs"].append((i, 0, aerr or "地址读取失败"))
-                else:
-                    a = self.eval_pointer(c["expr"])
-                    res["addrs"].append((i, a, ""))
-            except Exception as e:              # noqa: BLE001
-                res["addrs"].append((i, 0, short_err(e)))
         for i, c in (cheats or []):
             try:
                 with self._switch_cheat_lock:
@@ -8820,28 +8824,6 @@ class App(object):
                            (self._map_text(c, raw)
                             if c.get("show_text") else "") or "-")
             self._cell(i, "state", state)
-        for i, addr, err in res.get("addrs", []):
-            if not 0 <= i < len(self.cheats):
-                continue
-            c = self.cheats[i]
-            if c.get("on"):          # 锁值中的行由锁值循环更新地址
-                continue
-            if is_asm_kind(c.get("kind")):
-                ok = bool(addr) and not err
-                if c.get("addr_ok") is not ok:
-                    c["addr"] = 0
-                    c["addr_ok"] = ok
-                    c["addr_err"] = "" if ok else (err or "地址读取失败")
-                    self._cell(i, "addr", "读取成功" if ok else "失败")
-                    self._sync_asm_addr_overlays()
-                elif not ok:
-                    c["addr_err"] = err or "地址读取失败"
-                continue
-            if err or not addr:
-                continue
-            if c.get("addr") != addr:
-                c["addr"] = addr
-                self._cell(i, "addr", fmt_addr(addr))
         for i, err in res.get("cheats", []):
             if not 0 <= i < len(self.cheats):
                 continue
@@ -8869,8 +8851,9 @@ class App(object):
     def refresh_addresses(self, force=False):
         """把每行的指针表达式解析成地址（顺带读一次当前值），填进表格。
 
-        force=True（连接设备 / 「刷新地址」按钮）：已有地址也重算；
-        其他情况只补还没算过的行。锁值中的行由锁值循环自己更新，跳过。
+        force=True（连接设备）：已有地址也重算一次；
+        其他情况只补还没算过的行。之后不再定时重算（只有「数值读取」每
+        300ms 刷新时顺带更新地址）。锁值中的行由锁值循环自己更新，跳过。
         ASM 开关只校验全部地址能否解析，地址列显示 成功 / 失败。
         """
         if not self.n:                     # 没连接就静默跳过，别把状态栏的提示顶掉
