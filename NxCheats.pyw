@@ -3132,11 +3132,8 @@ class GdbEmu(object):
 
     GDB_PORT = GDB_PORT
     PACKET = 0x4000          # qSupported 报的 PacketSize=4000（16 KB）
-    MAIN_MIN = 0x10000       # 小于 64 KB 的可执行段是 rtld，不算主程序
     PROC_NAMES = ("eden.exe", "yuzu.exe", "lichii.exe", "eglantine.exe",
                   "ryujinx.exe", "sudachi.exe", "suyu.exe")
-    WAIT_MAP_SEC = 12.0      # 放行后等映射稳定（着色器加载）的最长时间
-    WAIT_MAP_STABLE = 3      # 连续这么多次映射数量不变就认为加载完了
 
     kind = "emu"
     name = "模拟器 GDB"
@@ -3153,6 +3150,7 @@ class GdbEmu(object):
         self.heap_end = 0
         self.alias_addr = 0
         self.alias_end = 0
+        self._heap_direct_cache = None
         self.tid = 0
         self.pid = 0
         self.bid = ""
@@ -3160,6 +3158,10 @@ class GdbEmu(object):
         self.diag = []
         self.running = True
         self._resumed = False
+        self._alive = True
+        self._watch_stop = threading.Event()
+        self._watch_thread = None
+        self.auto_resume_count = 0
         self._code = []
         self.host_base = 0
         self.guest_size = 1 << 39
@@ -3177,11 +3179,10 @@ class GdbEmu(object):
                 "3. 如果模拟器开着、端口却拒绝连接，说明它的 GDB stub 已经退出，"
                 "去设置里把 GDB Stub 关掉再勾上。" % (host, port, e))
         self.sock.settimeout(timeout)
-        for cmd, t in (("qSupported:multiprocess+;swbreak+;hwbreak+", 4), ("?", 3)):
-            try:
-                self.command(cmd, timeout=t)
-            except LinkError:
-                pass
+        try:
+            self.command("?", timeout=3)
+        except LinkError:
+            pass
         self._open_mirror()
         if self.hproc:
             self.name = "模拟器直读"
@@ -3194,6 +3195,7 @@ class GdbEmu(object):
     def _fill(self):
         chunk = self.sock.recv(65536)
         if not chunk:
+            self._alive = False
             raise LinkError("模拟器关闭了 GDB 连接")
         self.buf += chunk
 
@@ -3230,6 +3232,7 @@ class GdbEmu(object):
                 self._send(payload)
                 return self._read_packet()
             except OSError as e:
+                self._alive = False
                 raise LinkError("%s 失败：%s" % (payload.split(",")[0], e))
             finally:
                 try:
@@ -3249,6 +3252,88 @@ class GdbEmu(object):
             except ValueError:
                 pass
         return r if r not in ("OK", "") else ""
+
+    def _poll_packets(self, timeout=0.2):
+        """非阻塞收包：只解析已经到达的完整包，超时返回空列表。"""
+        with self.lock:
+            if not self.sock or not self._alive:
+                return []
+            out = []
+            old = self.sock.gettimeout()
+            try:
+                self.sock.settimeout(timeout)
+                try:
+                    chunk = self.sock.recv(65536)
+                except socket.timeout:
+                    return []
+                except OSError:
+                    self._alive = False
+                    return []
+                if not chunk:
+                    self._alive = False
+                    return []
+                self.buf += chunk
+                while True:
+                    while self.buf[:1] in (b"+", b"-"):
+                        self.buf = self.buf[1:]
+                    if not self.buf.startswith(b"$"):
+                        idx = self.buf.find(b"$")
+                        if idx < 0:
+                            self.buf = b""
+                            break
+                        self.buf = self.buf[idx:]
+                    end = self.buf.find(b"#", 1)
+                    if end < 0 or len(self.buf) < end + 3:
+                        break
+                    payload = self.buf[1:end].decode("ascii", "replace")
+                    self.buf = self.buf[end + 3:]
+                    try:
+                        self.sock.sendall(b"+")
+                    except OSError:
+                        pass
+                    out.append(payload)
+            finally:
+                try:
+                    self.sock.settimeout(old)
+                except OSError:
+                    pass
+            return out
+
+    def _start_stop_watcher(self):
+        if self._watch_thread is not None and self._watch_thread.is_alive():
+            return
+        self._watch_stop.clear()
+        self._watch_thread = threading.Thread(
+            target=self._stop_watch_loop, daemon=True)
+        self._watch_thread.start()
+
+    def _stop_watch_loop(self):
+        """放行后监听 GDB 停止包：游戏意外停住（如未映射访问）时自动再 c。"""
+        while not self._watch_stop.is_set() and self._alive:
+            try:
+                packets = self._poll_packets(0.2)
+            except Exception:                   # noqa: BLE001
+                break
+            for pkt in packets:
+                if not pkt:
+                    continue
+                if pkt[0] in "WX":              # 游戏进程结束
+                    self._alive = False
+                    return
+                if pkt[0] not in "TS":
+                    continue
+                self.auto_resume_count += 1
+                self.diag.append("自动继续运行 #%d（%s）"
+                                 % (self.auto_resume_count, pkt[:40]))
+                with self.lock:
+                    try:
+                        self._send("c")
+                        self._resumed = True
+                    except OSError:
+                        self._alive = False
+                        return
+            if not self._watch_stop.is_set():
+                self._watch_stop.wait(0.05)
 
     def _continue(self):
         """放行：运行中不会有回包，所以只发不等（顺手把 ack 吃掉）。"""
@@ -3272,16 +3357,46 @@ class GdbEmu(object):
         self._continue()
 
     # ---------- 地址换算
-    def _xlate(self, addr):
-        """逻辑堆地址 → alias 窗口（仅在直读失败时当备用地址用）。"""
+    def _heap_direct(self):
+        """Heap 区间在 mappings 里直接映射了吗？
+
+        Lichii 的 Heap 是可直接读的真实区间（内存里的指针值也指向这里），alias
+        只是另一块窗口；eden 的 Heap 是逻辑地址、mappings 里没有，真正可读的是
+        往下 4 GB 的 alias 窗口。有 Heap 映射就不要再换算到 alias。
+        """
+        if self._heap_direct_cache is not None:
+            return self._heap_direct_cache
+        h0, h1 = self.heap_addr or 0, self.heap_end or 0
+        if not (h0 and h1 > h0) or not self.maps:
+            return False
+        ok = False
+        for a, b, perm, _name in self.maps:
+            if perm != "Free" and "r" in perm.lower() and a < h1 and b > h0:
+                ok = True
+                break
+        self._heap_direct_cache = ok
+        return ok
+
+    def _mirror_addr(self, addr):
+        """堆地址的另一块映射窗口（Heap ↔ alias）；不在 Heap 区间就原样返回。
+
+        读写都先试原地址、失败再用这个地址兜底，不依赖布局探测结果（兼容
+        Eden 与 Lichii 两种堆窗口）。
+        """
         h0, h1 = self.heap_addr or 0, self.heap_end or 0
         a0 = self.alias_addr or 0
         if h0 and h1 > h0 and h0 <= addr < h1:
             if a0:
                 return addr - (h0 - a0)
-            # info 里没有 Alias 行：eden 的 alias 窗口就在逻辑堆下面 4 GB
+            # info 里没有 Alias 行：窗口就在逻辑堆下面 4 GB
             return addr - 0x100000000
         return addr
+
+    def _xlate(self, addr):
+        """主窗口地址：Heap 直接映射时用原地址（Lichii），否则换算到 alias（Eden）。"""
+        if self._heap_direct():
+            return addr
+        return self._mirror_addr(addr)
 
     # ---------- 直读镜像（fastmem + ReadProcessMemory） ----------
     def _open_mirror(self):
@@ -3323,12 +3438,9 @@ class GdbEmu(object):
                 return True
         return False
 
-    def _rpm(self, addr, n):
-        """ReadProcessMemory 读镜像；失败返回 None，由调用方退回 GDB。"""
-        if not self.hproc or n <= 0:
-            return None
-        addr = self._xlate(addr)
-        if addr < 0 or addr + n > self.guest_size:
+    def _rpm_at(self, addr, n):
+        """从镜像的 guest 地址 addr 读 n 字节；读不到返回 None。"""
+        if not self.hproc or n <= 0 or addr < 0 or addr + n > self.guest_size:
             return None
         tls = getattr(self, "_tls", None)
         if tls is None:
@@ -3344,6 +3456,18 @@ class GdbEmu(object):
         if not ok or got.value != n:
             return None
         return ctypes.string_at(ctypes.addressof(buf), n)
+
+    def _rpm(self, addr, n):
+        """ReadProcessMemory 读镜像：先直接地址，读不到再试 alias；失败退回 GDB。"""
+        if not self.hproc or n <= 0:
+            return None
+        data = self._rpm_at(addr, n)
+        if data is not None:
+            return data
+        alt = self._mirror_addr(addr)
+        if alt != addr:
+            return self._rpm_at(alt, n)
+        return None
 
     # ---------- 内存（有直读镜像走 RPM，失败再退回 GDB 包） ----------
     def _read_at(self, addr, size, chunk=0x1000):
@@ -3364,7 +3488,7 @@ class GdbEmu(object):
         try:
             return self._read_at(addr, size)
         except LinkError:
-            alt = self._xlate(addr)
+            alt = self._mirror_addr(addr)
             if alt == addr:
                 raise
             return self._read_at(alt, size)
@@ -3390,7 +3514,7 @@ class GdbEmu(object):
         try:
             self._write_at(addr, data)
         except LinkError:
-            alt = self._xlate(addr)
+            alt = self._mirror_addr(addr)
             if alt == addr:
                 raise
             self._write_at(alt, data)
@@ -3398,15 +3522,19 @@ class GdbEmu(object):
     def write(self, addr, data):
         data = bytes(data)
         if self.hproc and not self._in_code(addr, len(data)):
-            x = self._xlate(addr)
-            if 0 <= x and x + len(data) <= self.guest_size:
-                buf = ctypes.create_string_buffer(data, len(data))
-                wrote = ctypes.c_size_t()
-                ok = k32.WriteProcessMemory(
-                    self.hproc, ctypes.c_void_p(self.host_base + x),
-                    buf, len(data), ctypes.byref(wrote))
-                if ok and wrote.value == len(data):
-                    return
+            xs = [addr]
+            alt = self._mirror_addr(addr)
+            if alt != addr:
+                xs.append(alt)
+            for x in xs:
+                if 0 <= x and x + len(data) <= self.guest_size:
+                    buf = ctypes.create_string_buffer(data, len(data))
+                    wrote = ctypes.c_size_t()
+                    ok = k32.WriteProcessMemory(
+                        self.hproc, ctypes.c_void_p(self.host_base + x),
+                        buf, len(data), ctypes.byref(wrote))
+                    if ok and wrote.value == len(data):
+                        return
         self._gdb_write(addr, data)
 
     # ---------- 映射
@@ -3420,6 +3548,7 @@ class GdbEmu(object):
                 name = m.group(4).strip().split()[0] if m.group(4).strip() else "-"
                 self.maps.append((int(m.group(1), 16), int(m.group(2), 16) + 1,
                                   m.group(3), name))
+        self._heap_direct_cache = None
         return self.maps
 
     @staticmethod
@@ -3472,98 +3601,48 @@ class GdbEmu(object):
             m = re.search(r"Heap:\s*(?:0x)?([0-9A-Fa-f]+)", text)
             if m:
                 self.heap_addr = int(m.group(1), 16)
+        self._heap_direct_cache = None
         return text
 
-    def libraries(self):
-        out, off = [], 0
-        for _ in range(16):
-            try:
-                r = self.command("qXfer:libraries:read::%x,%x" % (off, 0x2000))
-            except LinkError:
-                break
-            if not r:
-                break
-            tag, data = r[0], r[1:]
-            out.append(data)
-            off += len(data)
-            if tag == "l":
-                break
-        mods = []
-        for m in re.finditer(r"<library\b[^>]*>", "".join(out)):
-            tag = m.group(0)
-            name = re.search(r'name="([^"]*)"', tag)
-            addr = re.search(r'addr="(0x[0-9A-Fa-f]+)"', tag)
-            if name and addr:
-                mods.append((name.group(1), int(addr.group(1), 16)))
-        return mods
-
-    def _pick_main(self):
-        """主模块：先看模块表；否则取地址最低且 ≥64 KB 的可执行段（跳过 rtld）。"""
-        try:
-            for name, base in self.libraries():
-                if "main" in (name or "").lower():
-                    return base, name
-        except (LinkError, OSError):
-            pass
-        code = [r for r in self.mappings()
-                if r[2] != "Free" and "x" in r[2] and r[1] - r[0] >= self.MAIN_MIN]
-        if not code:
-            return None
-        start, stop, _perm, name = min(code, key=lambda r: r[0])
-        return start, "%s %.1f MB" % (name, (stop - start) / 1048576.0)
-
-    def wait_main(self, note=None, timeout=90.0, interval=1.0):
-        end = time.time() + timeout
-        last = "还没看到可执行段"
-        while time.time() < end:
-            try:
-                pick = self._pick_main()
-                if pick:
-                    start, info = pick
-                    self.read(start, 4)
-                    self.main_addr = start
-                    if note:
-                        note("主模块已就位：0x%X（%s）" % (start, info))
-                    return start
-                if note:
-                    note("等待游戏加载…（%s）" % last)
-            except LinkError as e:
-                last = short_err(e)
-            time.sleep(interval)
-        raise LinkError("等游戏加载超时（%d 秒，%s）" % (timeout, last))
-
-    # ---------- 准备（和 NxSearch.pyw 的模拟器连接方式一致） ----------
+    # ---------- 准备（按 emuhost 的稳定流程：先等游戏就绪，再只放行一次） ----------
     def prepare(self, note=None):
         self.diag = []
-        # 连上时游戏通常停在 GDB stub 的初始挂起处：先在暂停状态查 main / info / 映射
-        self.wait_main(note=note)
-        self.diag.append("主模块 0x%X" % self.main_addr)
-        self._info()
-        regs = self.all_regions(refresh=True)
+        # 连上时目标通常停在 GDB stub 的初始挂起处：先在暂停状态查询 info / mappings，
+        # 等到出现游戏主模块（>=64KB 的可执行段）再继续；期间绝不提前放行。
+        regs = []
+        start = 0
+        info = ""
+        while True:
+            if not self._alive:
+                raise LinkError("模拟器关闭了 GDB 连接")
+            self._info()
+            regs = self.all_regions(refresh=True)
+            if not self._alive:
+                raise LinkError("模拟器关闭了 GDB 连接")
+            code = sorted([r for r in self.maps
+                           if r[2] != "Free" and "x" in r[2].lower()],
+                          key=lambda r: r[0])
+            if code:
+                # 第一个可执行段是 rtld，第二个才是主模块（和 Breeze/emuhost 一致）
+                start, stop, _perm, name = code[1] if len(code) > 1 else code[0]
+                info = "%s %.1f MB" % (name, (stop - start) / 1048576.0)
+                break
+            if note:
+                note("等待游戏加载…（映射 %d 段）" % len(regs))
+            time.sleep(1.0)
+        self.main_addr = start
+        self.diag.append("主模块 0x%X（%s）" % (start, info))
         self.diag.append("TID %s  heap=0x%X-0x%X  alias=0x%X"
                          % ("%016X" % self.tid if self.tid else "-",
                             self.heap_addr, self.heap_end, self.alias_addr))
         self.diag.append("枚举到 %d 段映射" % len(regs))
-        self._ensure_running()      # 枚举完再放行一次
-        # 刚放行的游戏还在加载（着色器等），映射会一段段多出来；
-        # 等到连续几次数量不变再用，免得用户还得重连一次才看到全部映射。
-        last, stable = -1, 0
-        end = time.time() + self.WAIT_MAP_SEC
-        while time.time() < end:
-            regs = self.all_regions(refresh=True)
-            if len(regs) == last:
-                stable += 1
-                if stable >= self.WAIT_MAP_STABLE:
-                    break
-            else:
-                stable, last = 0, len(regs)
-            if note:
-                note("等待游戏加载完…（映射 %d 段）" % len(regs))
-            time.sleep(0.6)
+        if not self.hproc:
+            self._open_mirror()
         self._code = [(r.addr, r.end) for r in regs if r.perm & 4]
         if self.mirror_note:
             self.diag.append(self.mirror_note)
-        self._ensure_running()      # 上面又枚举了好几轮映射，最后再放行一次
+        self._ensure_running()      # 只放行一次；之后由后台监听停止包并自动续跑
+        self._start_stop_watcher()
         return self.pid, regs
 
     def build_bid(self):
@@ -3598,7 +3677,12 @@ class GdbEmu(object):
         return 0
 
     def close(self):
-        """关连接：先收掉直读句柄；目标还停着先放行，再 detach。"""
+        """关连接：先停停止包监听、收掉直读句柄；目标还停着先放行，再 detach。"""
+        self._watch_stop.set()
+        t = self._watch_thread
+        if t is not None and t.is_alive() and t is not threading.current_thread():
+            t.join(1.0)
+        self._watch_thread = None
         if self.hproc:
             try:
                 k32.CloseHandle(self.hproc)
@@ -3620,9 +3704,16 @@ class GdbEmu(object):
 
 
 def heap_base_of(n):
-    """heap+ 的基址：模拟器用 alias 起点，实机用堆头。"""
+    """heap+ 的基址：Heap 直接映射时用 Heap 起点，否则用 alias 起点；实机用堆头。"""
     if not n:
         return 0
+    hd = getattr(n, "_heap_direct", None)
+    if callable(hd):
+        try:
+            if hd():
+                return getattr(n, "heap_addr", 0) or 0
+        except Exception:               # noqa: BLE001
+            pass
     return getattr(n, "alias_addr", 0) or getattr(n, "heap_addr", 0) or 0
 
 
@@ -8415,13 +8506,26 @@ class App(object):
 
         if kind == "emu":
             def job():
-                link = GdbEmu()
-                try:
-                    link.prepare(note=lambda s: self.q.put(("status", s)))
-                except Exception:
-                    link.close()            # 半开的 GDB 连接要收干净
-                    raise
-                return link
+                while True:
+                    link = None
+                    try:
+                        link = GdbEmu()
+                        link.prepare(
+                            note=lambda s: self.q.put(("status", s)))
+                        return link
+                    except Exception as e:      # noqa: BLE001
+                        if link is not None:
+                            try:
+                                link.close()
+                            except Exception:   # noqa: BLE001
+                                pass
+                        msg = short_err(e)
+                        if "连不上模拟器" in msg:
+                            msg = "等待模拟器开启 GDB 端口 %d…" % GDB_PORT
+                        else:
+                            msg = "等待模拟器 / 游戏加载…（%s）" % msg
+                        self.q.put(("status", msg))
+                        time.sleep(1.0)
         elif kind == "botbase":
             def job():
                 link = Botbase(host)
